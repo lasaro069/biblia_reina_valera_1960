@@ -2,8 +2,10 @@ package com.example
 
 import android.Manifest
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -54,6 +56,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.*
 import com.example.ui.BibleViewModel
@@ -117,6 +122,48 @@ fun BibleApp(viewModel: BibleViewModel) {
         } else {
             Toast.makeText(context, "Permiso de micrófono denegado para grabar notas.", Toast.LENGTH_LONG).show()
         }
+    }
+
+    // Refresh Verse of the Day on resume, date/time/timezone broadcasts, and scheduled rollover
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshVerseOfTheDay()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(context, viewModel) {
+        val timeChangeReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                viewModel.refreshVerseOfTheDay()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_DATE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        ContextCompat.registerReceiver(
+            context,
+            timeChangeReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose {
+            context.unregisterReceiver(timeChangeReceiver)
+        }
+    }
+
+    LaunchedEffect(viewModel, viewModel.currentVerseDaySeed) {
+        val delayMs = viewModel.millisUntilNextVerseRollover()
+        delay(delayMs)
+        viewModel.refreshVerseOfTheDay()
     }
 
     // Effect for active recording duration counter
@@ -589,6 +636,38 @@ fun BibleApp(viewModel: BibleViewModel) {
             if (viewModel.showChapterSelection) {
                 ChapterSelectionDialog(viewModel)
             }
+
+            // --- Voice Note Delete Error Modal ---
+            viewModel.voiceNoteDeleteError?.let { deleteError ->
+                AlertDialog(
+                    onDismissRequest = { viewModel.dismissVoiceNoteDeleteError() },
+                    title = {
+                        Text(
+                            text = "No se pudo eliminar el audio",
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Text(text = deleteError.message)
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                val targetNote = deleteError.voiceNote
+                                viewModel.dismissVoiceNoteDeleteError()
+                                viewModel.deleteVoiceNote(targetNote)
+                            }
+                        ) {
+                            Text("Reintentar")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.dismissVoiceNoteDeleteError() }) {
+                            Text("Cerrar")
+                        }
+                    }
+                )
+            }
         }
     }
 }
@@ -615,7 +694,10 @@ fun ChapterTabs(viewModel: BibleViewModel) {
             for (i in 1..viewModel.selectedBook.chapters) {
                 Tab(
                     selected = viewModel.selectedChapter == i,
-                    onClick = { viewModel.selectedChapter = i },
+                    onClick = {
+                        viewModel.selectedVerse = null
+                        viewModel.selectedChapter = i
+                    },
                     text = {
                         Text(
                             text = "Cap $i",
@@ -759,7 +841,8 @@ fun HomeScreen(viewModel: BibleViewModel) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = 16.dp)
+            .testTag("home_lazy_column"),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         contentPadding = PaddingValues(top = 16.dp, bottom = 32.dp)
     ) {
@@ -805,7 +888,7 @@ fun HomeScreen(viewModel: BibleViewModel) {
                         if (book != null) {
                             val ref = verseOfTheDay.second
                             val chapter = if (ref.contains(':')) ref.split(':')[0].toIntOrNull() ?: 1 else ref.toIntOrNull() ?: 1
-                            val verse = if (ref.contains(':')) ref.split(':')[1].toIntOrNull() else null
+                            val verse = if (ref.contains(':')) ref.split(':')[1].substringBefore('-').toIntOrNull() else null
                             viewModel.selectBookAndChapter(book, chapter, verse)
                         }
                     }
@@ -945,18 +1028,22 @@ fun HomeScreen(viewModel: BibleViewModel) {
 
         // Dedicated Recommended reading banner
         item {
+            val currentPlan = viewModel.currentPlanEntry
             Card(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(180.dp),
+                    .fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary)
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp)
+                ) {
                     // High-quality simulated background image placeholder using text/styling
                     Box(
                         modifier = Modifier
-                            .fillMaxSize()
+                            .matchParentSize()
                             .background(
                                 Brush.verticalGradient(
                                     colors = listOf(
@@ -968,38 +1055,80 @@ fun HomeScreen(viewModel: BibleViewModel) {
                     )
                     Column(
                         modifier = Modifier
-                            .fillMaxSize()
+                            .fillMaxWidth()
+                            .align(Alignment.BottomStart)
                             .padding(20.dp),
                         verticalArrangement = Arrangement.Bottom
                     ) {
-                        Text(
-                            text = "RECOMENDADO PARA TI",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            letterSpacing = 1.2.sp
-                        )
-                        Text(
-                            text = "Día ${viewModel.currentPlanDay + 1}: ${viewModel.readingPlanPaz[viewModel.currentPlanDay].third}",
-                            fontFamily = FontFamily.Serif,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Button(
-                            onClick = {
-                                viewModel.goToCurrentPlanDay()
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ),
-                            shape = RoundedCornerShape(50.dp)
-                        ) {
-                            Text("Continuar Lectura", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        if (viewModel.isPlanCompleted || currentPlan == null) {
+                            Text(
+                                text = "PLAN DE 30 DÍAS DE PAZ",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                letterSpacing = 1.2.sp
+                            )
+                            Text(
+                                text = "Plan completado",
+                                fontFamily = FontFamily.Serif,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier.testTag("plan_banner_title")
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Completaste los ${viewModel.readingPlanPaz.size} días de lectura.",
+                                fontSize = 12.sp,
+                                color = Color.White.copy(alpha = 0.85f)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = {
+                                    viewModel.resetPlan()
+                                    Toast.makeText(context, "Plan de lectura reiniciado", Toast.LENGTH_SHORT).show()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                ),
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier.testTag("plan_banner_action_button")
+                            ) {
+                                Text("Reiniciar plan", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            Text(
+                                text = "PLAN DE 30 DÍAS · DÍA ${viewModel.currentPlanDay + 1} DE ${viewModel.readingPlanPaz.size}",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                letterSpacing = 1.2.sp
+                            )
+                            Text(
+                                text = "Día ${viewModel.currentPlanDay + 1}: ${currentPlan.third}",
+                                fontFamily = FontFamily.Serif,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("plan_banner_title")
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = {
+                                    viewModel.goToCurrentPlanDay()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                ),
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier.testTag("plan_banner_action_button")
+                            ) {
+                                Text("Continuar Lectura", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -1522,7 +1651,8 @@ fun NotesAndSavedQuotesScreen(
                                     .clickable {
                                         val book = BibleData.books.firstOrNull { it.name == quote.bookName }
                                         if (book != null) {
-                                            viewModel.selectBookAndChapter(book, quote.chapter)
+                                            val targetVerse = quote.verseRange.substringBefore('-').toIntOrNull()
+                                            viewModel.selectBookAndChapter(book, quote.chapter, targetVerse)
                                         }
                                     }
                             ) {
@@ -1895,10 +2025,17 @@ fun ChapterContent(book: BibleBook, chapter: Int, viewModel: BibleViewModel, onS
     val scrollState = androidx.compose.foundation.lazy.rememberLazyListState()
 
     // Scroll al versículo si hay uno seleccionado (ej. desde búsqueda)
-    LaunchedEffect(book, chapter) {
-        viewModel.selectedVerse?.let { target ->
-            scrollState.animateScrollToItem(target)
-            // Limpiamos la selección para que no salte al cambiar de capítulo por swipe
+    LaunchedEffect(
+        book,
+        chapter,
+        viewModel.selectedBook,
+        viewModel.selectedChapter,
+        viewModel.selectedVerse
+    ) {
+        val target = viewModel.selectedVerse
+        if (target != null && book == viewModel.selectedBook && chapter == viewModel.selectedChapter && verses.isNotEmpty()) {
+            val targetIndex = target.coerceIn(1, verses.size)
+            scrollState.scrollToItem(targetIndex)
             viewModel.selectedVerse = null
         }
     }
@@ -1907,7 +2044,8 @@ fun ChapterContent(book: BibleBook, chapter: Int, viewModel: BibleViewModel, onS
         state = scrollState,
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 20.dp)
+            .testTag("chapter_lazy_column_${book.name}_$chapter"),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         contentPadding = PaddingValues(top = 16.dp, bottom = 32.dp)
     ) {
@@ -2074,22 +2212,37 @@ fun ChapterContent(book: BibleBook, chapter: Int, viewModel: BibleViewModel, onS
             }
 
             // Plan Progression Shortcut
-            val plan = viewModel.readingPlanPaz[viewModel.currentPlanDay]
-            if (book.name == plan.first && chapter == plan.second) {
+            val currentPlan = viewModel.currentPlanEntry
+            if (currentPlan != null && book.name == currentPlan.first && chapter == currentPlan.second) {
+                val isFinalDay = viewModel.currentPlanDay == viewModel.readingPlanPaz.lastIndex
                 Button(
-                    onClick = { 
-                        viewModel.advancePlan()
-                        Toast.makeText(context, "¡Día del Plan Completado!", Toast.LENGTH_SHORT).show()
-                        viewModel.navigateTo("inicio")
+                    onClick = {
+                        val advanced = viewModel.advancePlan()
+                        if (advanced) {
+                            val msg = if (viewModel.isPlanCompleted) {
+                                "¡Plan completado! Terminaste los ${viewModel.readingPlanPaz.size} días."
+                            } else {
+                                "¡Día del Plan Completado!"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            viewModel.navigateTo("inicio")
+                        }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 24.dp),
+                        .padding(bottom = 24.dp)
+                        .testTag("complete_plan_day_button"),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Completar Día ${viewModel.currentPlanDay + 1}")
+                    Text(
+                        if (isFinalDay) {
+                            "Completar Día ${viewModel.currentPlanDay + 1} de ${viewModel.readingPlanPaz.size} (Final)"
+                        } else {
+                            "Completar Día ${viewModel.currentPlanDay + 1} de ${viewModel.readingPlanPaz.size}"
+                        }
+                    )
                 }
             }
         }
@@ -2106,8 +2259,11 @@ fun SearchAdvancedScreen(viewModel: BibleViewModel) {
     val keyboardController = LocalSoftwareKeyboardController.current
 
     // Recompute results when query changes
-    LaunchedEffect(viewModel.searchQuery, viewModel.selectedSearchScope) {
-        viewModel.performSearch()
+    LaunchedEffect(viewModel.searchQuery, viewModel.selectedSearchScope, viewModel.selectedBook) {
+        viewModel.performSearch(
+            queryOverride = viewModel.searchQuery,
+            scopeOverride = viewModel.selectedSearchScope
+        )
     }
 
     Column(
@@ -2123,7 +2279,7 @@ fun SearchAdvancedScreen(viewModel: BibleViewModel) {
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Busca pasajes por palabras clave u oraciones",
+            text = "Busca coincidencias literales por palabra o frase en el texto bíblico",
             fontSize = 14.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -2177,9 +2333,16 @@ fun SearchAdvancedScreen(viewModel: BibleViewModel) {
 
         // Match counter
         if (viewModel.searchQuery.trim().length >= 2) {
+            val count = viewModel.searchMatches.size
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = if (viewModel.isSearching) "Buscando coincidencias..." else "Se encontraron ${viewModel.searchMatches.size} concordancias",
+                    text = if (viewModel.isSearching) {
+                        "Buscando coincidencias..."
+                    } else if (count == 1) {
+                        "Se encontró 1 concordancia literal"
+                    } else {
+                        "Se encontraron $count concordancias literales"
+                    },
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.Bold
@@ -2197,7 +2360,7 @@ fun SearchAdvancedScreen(viewModel: BibleViewModel) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 32.dp)
         ) {
-            if (!viewModel.isSearching && viewModel.searchMatches.isEmpty() && viewModel.searchQuery.length >= 2) {
+            if (!viewModel.isSearching && viewModel.searchMatches.isEmpty() && viewModel.searchQuery.trim().length >= 2) {
                 item {
                     EmptyPlaceholderState(
                         icon = Icons.Default.SearchOff,
@@ -2221,7 +2384,7 @@ fun SearchAdvancedScreen(viewModel: BibleViewModel) {
                             .clickable {
                                 val book = BibleData.books.firstOrNull { it.name == match.bookName }
                                 if (book != null) {
-                                    viewModel.selectBookAndChapter(book, match.chapter)
+                                    viewModel.selectBookAndChapter(book, match.chapter, match.verseNumber)
                                 }
                             }
                     ) {
@@ -2383,6 +2546,7 @@ fun ChapterSelectionDialog(viewModel: BibleViewModel) {
                 IconButton(
                     onClick = {
                         if (currentIndex > 0) {
+                            viewModel.selectedVerse = null
                             viewModel.selectedBook = BibleData.books[currentIndex - 1]
                             viewModel.selectedChapter = 1
                         }
@@ -2408,6 +2572,7 @@ fun ChapterSelectionDialog(viewModel: BibleViewModel) {
                 IconButton(
                     onClick = {
                         if (currentIndex < BibleData.books.size - 1) {
+                            viewModel.selectedVerse = null
                             viewModel.selectedBook = BibleData.books[currentIndex + 1]
                             viewModel.selectedChapter = 1
                         }
@@ -2443,6 +2608,7 @@ fun ChapterSelectionDialog(viewModel: BibleViewModel) {
                                     else MaterialTheme.colorScheme.surfaceVariant
                                 )
                                 .clickable {
+                                    viewModel.selectedVerse = null
                                     viewModel.selectedChapter = chapterNum
                                     viewModel.showChapterSelection = false
                                 },

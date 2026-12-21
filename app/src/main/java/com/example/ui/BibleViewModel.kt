@@ -9,16 +9,54 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
-class BibleViewModel(application: Application) : AndroidViewModel(application) {
-    private val database = AppDatabase.getDatabase(application)
-    private val repository = BibleRepository(database.bibleDao())
+class BibleViewModel internal constructor(
+    application: Application,
+    private val clock: () -> Long,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val bookJsonLoader: suspend (BibleBook) -> String,
+    private val fileExistsChecker: (File) -> Boolean,
+    private val fileDeleter: (File) -> Boolean,
+    repositoryOverride: BibleRepository?
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(
+        application = application,
+        clock = { System.currentTimeMillis() },
+        ioDispatcher = Dispatchers.IO,
+        bookJsonLoader = { book ->
+            application.applicationContext.assets
+                .open("biblia/${book.fileName}")
+                .bufferedReader()
+                .use { it.readText() }
+        },
+        fileExistsChecker = { it.exists() },
+        fileDeleter = { it.delete() },
+        repositoryOverride = null
+    )
+
+    companion object {
+        private const val PREF_PLAN_DAY = "plan_paz_day"
+        private const val PREF_PLAN_COMPLETED = "plan_paz_completed"
+        private const val COLOMBIA_TIMEZONE_ID = "America/Bogota"
+        private const val VERSE_ROLLOVER_HOUR = 7
+    }
+
+    private val repository: BibleRepository =
+        repositoryOverride ?: BibleRepository(AppDatabase.getDatabase(application).bibleDao())
     private val prefs = application.getSharedPreferences("bible_settings", android.content.Context.MODE_PRIVATE)
 
     // --- Repositories Flows ---
@@ -158,18 +196,50 @@ class BibleViewModel(application: Application) : AndroidViewModel(application) {
         Triple("Salmos", 150, "Todo lo que respira alabe a JAH")
     )
 
-    var currentPlanDay by mutableIntStateOf(prefs.getInt("plan_paz_day", 0))
+    private val initialRawPlanDay = prefs.getInt(PREF_PLAN_DAY, 0)
+    var isPlanCompleted by mutableStateOf(
+        prefs.getBoolean(PREF_PLAN_COMPLETED, false) || initialRawPlanDay >= readingPlanPaz.size
+    )
         private set
 
-    fun advancePlan() {
-        if (currentPlanDay < readingPlanPaz.size - 1) {
+    var currentPlanDay by mutableIntStateOf(
+        initialRawPlanDay.coerceIn(0, readingPlanPaz.lastIndex)
+    )
+        private set
+
+    val currentPlanEntry: Triple<String, Int, String>?
+        get() = if (isPlanCompleted) null else readingPlanPaz.getOrNull(currentPlanDay)
+
+    fun advancePlan(): Boolean {
+        if (isPlanCompleted) return false
+        if (currentPlanDay < readingPlanPaz.lastIndex) {
             currentPlanDay++
-            prefs.edit().putInt("plan_paz_day", currentPlanDay).apply()
+            prefs.edit()
+                .putInt(PREF_PLAN_DAY, currentPlanDay)
+                .putBoolean(PREF_PLAN_COMPLETED, false)
+                .apply()
+        } else {
+            isPlanCompleted = true
+            prefs.edit()
+                .putInt(PREF_PLAN_DAY, readingPlanPaz.lastIndex)
+                .putBoolean(PREF_PLAN_COMPLETED, true)
+                .apply()
         }
+        return true
+    }
+
+    fun resetPlan() {
+        currentPlanDay = 0
+        isPlanCompleted = false
+        prefs.edit()
+            .putInt(PREF_PLAN_DAY, 0)
+            .putBoolean(PREF_PLAN_COMPLETED, false)
+            .apply()
     }
 
     fun goToCurrentPlanDay() {
-        val (bookName, chapter, _) = readingPlanPaz[currentPlanDay]
+        val entry = currentPlanEntry ?: return
+        val (bookName, chapter, _) = entry
         val book = BibleData.books.firstOrNull { it.name == bookName }
         if (book != null) {
             selectBookAndChapter(book, chapter)
@@ -182,17 +252,48 @@ class BibleViewModel(application: Application) : AndroidViewModel(application) {
     var searchMatches by mutableStateOf<List<SearchResult>>(emptyList())
     var isSearching by mutableStateOf(false)
 
-    fun performSearch() {
-        val query = searchQuery.trim()
-        if (query.length < 2) {
+    private var searchJob: Job? = null
+    private var latestSearchRequestId: Long = 0L
+
+    fun performSearch(
+        queryOverride: String = searchQuery,
+        scopeOverride: String = selectedSearchScope
+    ) {
+        val requestId = ++latestSearchRequestId
+        searchJob?.cancel()
+        searchJob = null
+
+        val normalizedQuery = queryOverride.trim()
+        if (normalizedQuery.length < 2) {
             searchMatches = emptyList()
+            isSearching = false
             return
         }
 
-        viewModelScope.launch {
-            isSearching = true
-            searchMatches = getSearchResults()
-            isSearching = false
+        val request = SearchRequest(
+            id = requestId,
+            query = normalizedQuery,
+            scope = scopeOverride,
+            currentBookName = selectedBook.name
+        )
+
+        isSearching = true
+        searchJob = viewModelScope.launch {
+            try {
+                val matches = executeSearch(request)
+                if (request.id == latestSearchRequestId) {
+                    searchMatches = matches
+                    isSearching = false
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.printStackTrace()
+                if (request.id == latestSearchRequestId) {
+                    searchMatches = emptyList()
+                    isSearching = false
+                }
+            }
         }
     }
     
@@ -205,20 +306,48 @@ class BibleViewModel(application: Application) : AndroidViewModel(application) {
     var previousScreenStack = mutableListOf<String>()
 
     // --- Verse of the Day ---
-    val verseOfTheDay: Triple<String, String, String> by derivedStateOf {
-        val colombiaZone = java.util.TimeZone.getTimeZone("America/Bogota")
-        val calendar = java.util.Calendar.getInstance(colombiaZone)
-        
-        // If it's before 07:00 AM, we use the "seed" from yesterday
-        if (calendar.get(java.util.Calendar.HOUR_OF_DAY) < 7) {
+    internal fun computeVerseDaySeed(nowMillis: Long = clock()): Int {
+        val colombiaZone = java.util.TimeZone.getTimeZone(COLOMBIA_TIMEZONE_ID)
+        val calendar = java.util.Calendar.getInstance(colombiaZone).apply {
+            timeInMillis = nowMillis
+        }
+        if (calendar.get(java.util.Calendar.HOUR_OF_DAY) < VERSE_ROLLOVER_HOUR) {
             calendar.add(java.util.Calendar.DAY_OF_YEAR, -1)
         }
-        
-        // Create a unique seed based on year and day of year
-        val seed = calendar.get(java.util.Calendar.YEAR) * 1000 + calendar.get(java.util.Calendar.DAY_OF_YEAR)
-        val random = java.util.Random(seed.toLong())
+        return calendar.get(java.util.Calendar.YEAR) * 1000 + calendar.get(java.util.Calendar.DAY_OF_YEAR)
+    }
+
+    fun millisUntilNextVerseRollover(): Long {
+        val now = clock()
+        val colombiaZone = java.util.TimeZone.getTimeZone(COLOMBIA_TIMEZONE_ID)
+        val next = java.util.Calendar.getInstance(colombiaZone).apply {
+            timeInMillis = now
+            if (get(java.util.Calendar.HOUR_OF_DAY) >= VERSE_ROLLOVER_HOUR) {
+                add(java.util.Calendar.DAY_OF_YEAR, 1)
+            }
+            set(java.util.Calendar.HOUR_OF_DAY, VERSE_ROLLOVER_HOUR)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        // +500ms buffer so waking up is strictly past the rollover boundary
+        return (next.timeInMillis - now + 500L).coerceAtLeast(1_000L)
+    }
+
+    var currentVerseDaySeed by mutableIntStateOf(computeVerseDaySeed(clock()))
+        private set
+
+    val verseOfTheDay: Triple<String, String, String> by derivedStateOf {
+        val random = java.util.Random(currentVerseDaySeed.toLong())
         val index = random.nextInt(BibleData.inspirationalVerses.size)
         BibleData.inspirationalVerses[index]
+    }
+
+    fun refreshVerseOfTheDay() {
+        val updatedSeed = computeVerseDaySeed(clock())
+        if (currentVerseDaySeed != updatedSeed) {
+            currentVerseDaySeed = updatedSeed
+        }
     }
 
     init {
@@ -378,19 +507,45 @@ class BibleViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    var voiceNoteDeleteError by mutableStateOf<VoiceNoteDeleteError?>(null)
+        private set
+
+    fun dismissVoiceNoteDeleteError() {
+        voiceNoteDeleteError = null
+    }
+
     fun deleteVoiceNote(voiceNote: VoiceNote) {
         viewModelScope.launch {
-            // Delete physical audio file from disk
-            try {
-                val file = java.io.File(voiceNote.filePath)
-                if (file.exists()) {
-                    file.delete()
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
+            if (activePlayingNoteId == voiceNote.id) {
+                audioRecorderPlayer.stopPlaying()
+                activePlayingNoteId = null
             }
-            // Delete record from database
-            repository.deleteVoiceNote(voiceNote)
+
+            val deletedFromDisk = withContext(ioDispatcher) {
+                try {
+                    val file = File(voiceNote.filePath)
+                    if (!fileExistsChecker(file)) {
+                        true
+                    } else {
+                        fileDeleter(file)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    false
+                }
+            }
+
+            if (deletedFromDisk) {
+                repository.deleteVoiceNote(voiceNote)
+                if (voiceNoteDeleteError?.voiceNote?.id == voiceNote.id) {
+                    voiceNoteDeleteError = null
+                }
+            } else {
+                voiceNoteDeleteError = VoiceNoteDeleteError(
+                    voiceNote = voiceNote,
+                    message = "No se pudo eliminar el archivo de audio de \"${voiceNote.title}\". La nota se conservó para que puedas intentarlo de nuevo."
+                )
+            }
         }
     }
 
@@ -435,27 +590,38 @@ class BibleViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- Search Logic & Advanced Queries ---
-    suspend fun getSearchResults(): List<SearchResult> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val query = searchQuery.trim().lowercase()
+    suspend fun getSearchResults(): List<SearchResult> {
+        val request = SearchRequest(
+            id = latestSearchRequestId,
+            query = searchQuery.trim(),
+            scope = selectedSearchScope,
+            currentBookName = selectedBook.name
+        )
+        return executeSearch(request)
+    }
+
+    internal suspend fun executeSearch(request: SearchRequest): List<SearchResult> = withContext(ioDispatcher) {
+        val query = request.query.trim().lowercase()
         if (query.length < 2) return@withContext emptyList<SearchResult>()
 
         val results = mutableListOf<SearchResult>()
-        val context = getApplication<android.app.Application>().applicationContext
-        
+
         for (book in BibleData.books) {
-            // Apply Scope Filter
-            when (selectedSearchScope) {
+            currentCoroutineContext().ensureActive()
+
+            when (request.scope) {
                 "Antiguo Testamento" -> if (book.isNewTestament) continue
                 "Nuevo Testamento" -> if (!book.isNewTestament) continue
-                "Libro Actual" -> if (book.name != selectedBook.name) continue
+                "Libro Actual" -> if (book.name != request.currentBookName) continue
             }
-            
+
             try {
-                // Optimize: Load book once, then iterate chapters
-                val jsonString = context.assets.open("biblia/${book.fileName}").bufferedReader().use { it.readText() }
+                val jsonString = bookJsonLoader(book)
+                currentCoroutineContext().ensureActive()
                 val chaptersArray = org.json.JSONArray(jsonString)
-                
+
                 for (chIndex in 0 until chaptersArray.length()) {
+                    currentCoroutineContext().ensureActive()
                     val versesArray = chaptersArray.getJSONArray(chIndex)
                     for (vIndex in 0 until versesArray.length()) {
                         val vText = versesArray.getString(vIndex).replace("/n", "\n")
@@ -471,34 +637,10 @@ class BibleViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
-            }
-        }
-
-        // Add dynamic theology matches only if searching the whole Bible and results are small
-        if (selectedSearchScope == "Toda la Biblia" && results.size < 3) {
-            val dynamicTheologies = listOf(
-                "gracia" to "Porque por gracia sois salvos por medio de la fe; y esto no de vosotros, pues es don de Dios.",
-                "amor" to "El amor es sufrido, es benigno; el amor no tiene envidia, el amor no es jactancioso, no se envanece.",
-                "fe" to "Es, pues, la fe la certeza de lo que se espera, la convicción de lo que no se ve.",
-                "paz" to "La paz os dejo, mi paz os doy; yo no os la doy como el mundo la da. No se turbe vuestro corazón.",
-                "pastor" to "Jehová es mi pastor; nada me faltará. En lugares de delicados pastos me hará descansar.",
-                "fortaleza" to "Jehová es mi fortaleza y mi cántico, y ha sido mi salvación. Él es mi Dios, y lo alabaré.",
-                "camino" to "Jesús le dijo: Yo soy el camino, y la verdad, y la vida; nadie viene al Padre, sino por mí."
-            )
-            for ((key, text) in dynamicTheologies) {
-                if (query.contains(key) || key.contains(query)) {
-                    val matchingBook = if (key == "pastor") "Salmos" else "Romanos"
-                    results.add(
-                        SearchResult(
-                            bookName = matchingBook,
-                            chapter = if (key == "pastor") 23 else 8,
-                            verseNumber = 1,
-                            text = text
-                        )
-                    )
-                }
             }
         }
 
@@ -510,6 +652,18 @@ class BibleViewModel(application: Application) : AndroidViewModel(application) {
         return sdf.format(java.util.Date())
     }
 }
+
+internal data class SearchRequest(
+    val id: Long,
+    val query: String,
+    val scope: String,
+    val currentBookName: String
+)
+
+data class VoiceNoteDeleteError(
+    val voiceNote: VoiceNote,
+    val message: String
+)
 
 data class SearchResult(
     val bookName: String,
