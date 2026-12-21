@@ -1,7 +1,10 @@
 package com.example
 
 import android.Manifest
+import android.accounts.AccountManager
+import android.app.Activity
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -51,6 +54,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -166,6 +172,64 @@ fun BibleApp(viewModel: BibleViewModel) {
         viewModel.refreshVerseOfTheDay()
     }
 
+    // Launchers for Google account picker & ZIP backup export/import
+    val googleAccountPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val email = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+            if (!email.isNullOrBlank()) {
+                viewModel.signInWithGoogleEmail(email)
+            } else {
+                Toast.makeText(context, "No se seleccionó ninguna cuenta de Google.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportAccountBackupToUri(uri)
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importAccountBackupFromUri(uri)
+        }
+    }
+
+    val launchGoogleSignIn: () -> Unit = {
+        try {
+            @Suppress("DEPRECATION")
+            val intent = AccountManager.newChooseAccountIntent(
+                null,
+                null,
+                arrayOf("com.google"),
+                null,
+                null,
+                null,
+                null
+            )
+            googleAccountPickerLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "No hay cuentas de Google disponibles en este dispositivo.", Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+            Toast.makeText(context, "No se pudo abrir el selector de cuentas de Google.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    LaunchedEffect(viewModel.backupStatusMessage) {
+        val msg = viewModel.backupStatusMessage
+        if (!msg.isNullOrBlank()) {
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            viewModel.clearBackupStatusMessage()
+        }
+    }
+
     // Effect for active recording duration counter
     LaunchedEffect(viewModel.isRecording, viewModel.isPaused) {
         if (viewModel.isRecording && !viewModel.isPaused) {
@@ -263,6 +327,9 @@ fun BibleApp(viewModel: BibleViewModel) {
                             FloatingActionButton(
                                 onClick = {
                                     expandableFabActive = false
+                                    if (!viewModel.requireAccount("Inicia sesión con tu correo para grabar y guardar notas de voz.")) {
+                                        return@FloatingActionButton
+                                    }
                                     // Check permission
                                     val hasPermission = ContextCompat.checkSelfPermission(
                                         context,
@@ -290,6 +357,9 @@ fun BibleApp(viewModel: BibleViewModel) {
                             FloatingActionButton(
                                 onClick = {
                                     expandableFabActive = false
+                                    if (!viewModel.requireAccount("Inicia sesión con tu correo para escribir y guardar notas de texto.")) {
+                                        return@FloatingActionButton
+                                    }
                                     editingNoteId = 0
                                     inputNoteTitle = ""
                                     inputNoteContent = ""
@@ -356,7 +426,17 @@ fun BibleApp(viewModel: BibleViewModel) {
                             showAddNoteDialog = true
                         }
                     )
-                    "perfil" -> ProfileAndConfigScreen(viewModel)
+                    "perfil" -> ProfileAndConfigScreen(
+                        viewModel = viewModel,
+                        onGoogleSignIn = launchGoogleSignIn,
+                        onExportBackup = {
+                            val emailPrefix = (viewModel.currentUserEmail ?: "respaldo").substringBefore("@")
+                            exportBackupLauncher.launch("rv1960_respaldo_$emailPrefix.zip")
+                        },
+                        onImportBackup = {
+                            importBackupLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                        }
+                    )
                     "lectura" -> ReadingCanvasScreen(viewModel, onSurfaceColor)
                     "buscar" -> SearchAdvancedScreen(viewModel)
                     "creditos" -> CreditsScreen(viewModel)
@@ -668,6 +748,145 @@ fun BibleApp(viewModel: BibleViewModel) {
                     }
                 )
             }
+
+            // --- Auth / Account Modal ---
+            if (viewModel.showAuthDialog) {
+                AuthDialog(
+                    viewModel = viewModel,
+                    onGoogleSignIn = launchGoogleSignIn
+                )
+            }
+
+            // --- Legacy Data Migration Confirmation Dialog (A1) ---
+            val migrationPrompt = viewModel.pendingLegacyMigration
+            if (migrationPrompt != null) {
+                AlertDialog(
+                    onDismissRequest = { viewModel.deferLegacyDataMigration() },
+                    title = {
+                        Text(
+                            text = "Datos previos detectados",
+                            fontFamily = FontFamily.Serif,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Hay registros anteriores sin cuenta asignada en este dispositivo:",
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = "• ${migrationPrompt.notesCount} notas de texto\n" +
+                                    "• ${migrationPrompt.voiceNotesCount} notas de voz\n" +
+                                    "• ${migrationPrompt.quotesCount} citas guardadas",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (migrationPrompt.includesPreferences) {
+                                Text("También se transferirán los ajustes anteriores, las lecturas recientes y el progreso del plan. Reemplazarán los valores correspondientes de esta cuenta.")
+                            }
+                            Text(
+                                text = "¿Deseas asignarlos a ${migrationPrompt.targetEmail}? Si aplazas esta decisión, permanecerán sin propietario hasta que los reclames.",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(onClick = { viewModel.confirmLegacyDataMigration() }) {
+                            Text("Asignar a mi cuenta")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.deferLegacyDataMigration() }) {
+                            Text("Aplazar")
+                        }
+                    }
+                )
+            }
+
+            // --- Backup Restore Preview Dialog (M3) ---
+            val restorePreview = viewModel.pendingBackupRestore
+            if (restorePreview != null) {
+                val backupIsBehind = !restorePreview.backupPlanCompleted &&
+                    (restorePreview.currentPlanCompleted || restorePreview.backupPlanDay < restorePreview.currentPlanDay)
+                var applySettingsChecked by remember(restorePreview.exportedAt, restorePreview.email) {
+                    mutableStateOf(!backupIsBehind)
+                }
+                AlertDialog(
+                    onDismissRequest = { viewModel.cancelPendingBackupRestore() },
+                    title = {
+                        Text(
+                            text = "Vista previa de restauración",
+                            fontFamily = FontFamily.Serif,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Respaldo del ${formatTimestamp(restorePreview.exportedAt)} para ${restorePreview.email}",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Se añadirán sin sobrescribir duplicados:\n" +
+                                    "• ${restorePreview.newNotesCount} notas de texto nuevas\n" +
+                                    "• ${restorePreview.newVoiceNotesCount} notas de voz con audio\n" +
+                                    "• ${restorePreview.newQuotesCount} citas nuevas",
+                                fontSize = 13.sp
+                            )
+                            Text("Audios por reparar: ${restorePreview.repairedCount}. Duplicados omitidos: ${restorePreview.skippedCount}.", fontSize = 13.sp)
+                            if (restorePreview.missingAudioTitles.isNotEmpty()) {
+                                Text(
+                                    text = "Aviso: faltan ${restorePreview.missingAudioTitles.size} audios (${restorePreview.missingAudioTitles.joinToString(", ")}) y no se crearán registros vacíos.",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            HorizontalDivider()
+                            val currentPlanLabel = if (restorePreview.currentPlanCompleted) "completado" else "día ${restorePreview.currentPlanDay + 1}"
+                            val backupPlanLabel = if (restorePreview.backupPlanCompleted) "completado" else "día ${restorePreview.backupPlanDay + 1}"
+                            Text(
+                                text = "Progreso del plan: actual ($currentPlanLabel) · respaldo ($backupPlanLabel)",
+                                fontSize = 12.sp
+                            )
+                            if (backupIsBehind) {
+                                Text(
+                                    text = "El respaldo tiene un progreso anterior al actual. Se conservará tu progreso a menos que marques la casilla.",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { applySettingsChecked = !applySettingsChecked }
+                            ) {
+                                Checkbox(
+                                    checked = applySettingsChecked,
+                                    onCheckedChange = { applySettingsChecked = it }
+                                )
+                                Text(
+                                    text = "Aplicar ajustes y progreso del respaldo (tema ${restorePreview.backupThemeName}, ${restorePreview.backupFontSizeSp.toInt()} sp)",
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(onClick = { viewModel.confirmPendingBackupRestore(applySettingsChecked) }) {
+                            Text("Restaurar")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.cancelPendingBackupRestore() }) {
+                            Text("Cancelar")
+                        }
+                    }
+                )
+            }
         }
     }
 }
@@ -949,13 +1168,16 @@ fun HomeScreen(viewModel: BibleViewModel) {
                                 Icon(Icons.Default.Share, contentDescription = "Compartir versículo", tint = MaterialTheme.colorScheme.primary)
                             }
                             IconButton(onClick = {
+                                val wasLoggedIn = viewModel.isLoggedIn
                                 viewModel.toggleSaveQuote(
                                     verseOfTheDay.first,
                                     verseOfTheDay.second.split(":")[0].toInt(),
                                     verseOfTheDay.second.split(":")[1],
                                     verseOfTheDay.third
                                 )
-                                Toast.makeText(context, "Versículo Guardado como Favorito", Toast.LENGTH_SHORT).show()
+                                if (wasLoggedIn) {
+                                    Toast.makeText(context, "Versículo Guardado como Favorito", Toast.LENGTH_SHORT).show()
+                                }
                             }) {
                                 Icon(Icons.Default.Favorite, contentDescription = "Guardar en citas bíblicas", tint = Color.Red)
                             }
@@ -1406,6 +1628,32 @@ fun NotesAndSavedQuotesScreen(
         )
         Spacer(modifier = Modifier.height(12.dp))
 
+        if (!viewModel.isLoggedIn) {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Inicia sesión con tu correo para guardar y respaldar tus notas de texto, audios y citas destacadas.",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Button(
+                        onClick = {
+                            viewModel.requireAccount("Inicia sesión con tu correo para guardar y respaldar tus notas y citas.")
+                        },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Iniciar sesión con correo", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         // Fixed pills Row
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1761,7 +2009,12 @@ fun EmptyPlaceholderState(icon: androidx.compose.ui.graphics.vector.ImageVector,
 // SCREEN 4: PROFILE & CONFIG (AJUSTES)
 // ==========================================
 @Composable
-fun ProfileAndConfigScreen(viewModel: BibleViewModel) {
+fun ProfileAndConfigScreen(
+    viewModel: BibleViewModel,
+    onGoogleSignIn: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit
+) {
     val context = LocalContext.current
 
     Column(
@@ -1778,11 +2031,127 @@ fun ProfileAndConfigScreen(viewModel: BibleViewModel) {
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Ajustes de lectura y tema",
+            text = "Cuenta, respaldo y ajustes de lectura",
             fontSize = 14.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(20.dp))
+
+        // Account & Backup Card
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Cuenta y Respaldo",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+                if (!viewModel.isLoggedIn) {
+                    Text(
+                        text = "Sin sesión iniciada (modo lectura). Inicia sesión con tu correo para guardar notas, audios, citas y personalizaciones con respaldo persistente.",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                viewModel.requireAccount("Inicia sesión o crea una cuenta con tu correo electrónico.")
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("open_auth_button")
+                        ) {
+                            Text("Iniciar sesión", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = onGoogleSignIn,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Google", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                } else {
+                    val account = viewModel.currentAccount
+                    val email = viewModel.currentUserEmail ?: ""
+                    val providerLabel = if (account?.authProvider == "google") "Google" else "Correo y contraseña"
+                    Text(
+                        text = account?.displayName ?: email.substringBefore("@"),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "$email · $providerLabel",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.testTag("active_account_email")
+                    )
+                    val autoBackupText = viewModel.lastAutoBackupTimestamp?.let { ts ->
+                        "Copia automática local (JSON sin audios): ${formatTimestamp(ts)}"
+                    } ?: "Copia automática local (JSON sin audios): pendiente"
+                    Text(
+                        text = autoBackupText,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (!viewModel.lastAutoBackupError.isNullOrBlank()) {
+                        Text(
+                            text = "Error en copia automática: ${viewModel.lastAutoBackupError}",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    val zipExportText = viewModel.lastZipExportTimestamp?.let { ts ->
+                        "Último ZIP exportado (incluye audios): ${formatTimestamp(ts)}"
+                    } ?: "Último ZIP exportado (incluye audios): aún no generado"
+                    Text(
+                        text = zipExportText,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (!viewModel.lastZipExportError.isNullOrBlank()) {
+                        Text(
+                            text = "Error al exportar ZIP: ${viewModel.lastZipExportError}",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onExportBackup,
+                            enabled = !viewModel.isBackupBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Exportar (.zip)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = onImportBackup,
+                            enabled = !viewModel.isBackupBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Restaurar (.zip)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    TextButton(
+                        onClick = { viewModel.signOut() },
+                        modifier = Modifier.testTag("sign_out_button")
+                    ) {
+                        Text("Cerrar sesión", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
 
         // Typography adjustments
         Card(
@@ -1796,6 +2165,13 @@ fun ProfileAndConfigScreen(viewModel: BibleViewModel) {
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp
                 )
+                if (!viewModel.isLoggedIn) {
+                    Text(
+                        text = "Inicia sesión para guardar tus personalizaciones.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1805,6 +2181,7 @@ fun ProfileAndConfigScreen(viewModel: BibleViewModel) {
                     Slider(
                         value = viewModel.readerFontSizeSp,
                         onValueChange = { viewModel.readerFontSizeSp = it },
+                        enabled = viewModel.isLoggedIn,
                         valueRange = 14f..32f,
                         modifier = Modifier
                             .weight(1f)
@@ -2131,17 +2508,20 @@ fun ChapterContent(book: BibleBook, chapter: Int, viewModel: BibleViewModel, onS
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
+                            val wasLoggedIn = viewModel.isLoggedIn
                             viewModel.toggleSaveQuote(
                                 book.name,
                                 chapter,
                                 verseNum.toString(),
                                 verseText
                             )
-                            Toast.makeText(
-                                context,
-                                if (!isBookmarked) "Versículo Guardado" else "Versículo Eliminado",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            if (wasLoggedIn) {
+                                Toast.makeText(
+                                    context,
+                                    if (!isBookmarked) "Versículo Guardado" else "Versículo Eliminado",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.Top
@@ -2350,6 +2730,32 @@ fun SearchAdvancedScreen(viewModel: BibleViewModel) {
                 if (viewModel.isSearching) {
                     Spacer(modifier = Modifier.width(8.dp))
                     CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
+                }
+            }
+            if (!viewModel.isSearching && viewModel.searchFailedBooks.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Card(
+                    shape = RoundedCornerShape(10.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Búsqueda parcial. No se pudieron leer: ${viewModel.searchFailedBooks.joinToString(", ")}.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { viewModel.performSearch() }) {
+                            Text("Reintentar", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
@@ -2747,6 +3153,185 @@ fun ScripturePickerDialog(onDismiss: () -> Unit, onScriptureSelected: (String) -
                 }
             }) {
                 Text(if (selectedBook == null) "Cancelar" else "Atrás")
+            }
+        }
+    )
+}
+
+@Composable
+fun AuthDialog(
+    viewModel: BibleViewModel,
+    onGoogleSignIn: () -> Unit
+) {
+    var isRegisterMode by remember { mutableStateOf(false) }
+    var emailInput by remember { mutableStateOf("") }
+    var displayNameInput by remember { mutableStateOf("") }
+    var passwordInput by remember { mutableStateOf("") }
+    var confirmPasswordInput by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    val displayedError = localError ?: viewModel.authErrorMessage
+
+    AlertDialog(
+        onDismissRequest = { if (!viewModel.isAuthBusy) viewModel.dismissAuthDialog() },
+        title = {
+            Text(
+                text = if (isRegisterMode) "Crear Cuenta" else "Iniciar Sesión",
+                fontFamily = FontFamily.Serif,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                viewModel.authPromptReason?.let { reason ->
+                    Text(
+                        text = reason,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SubTabPill(
+                        text = "Iniciar sesión",
+                        isSelected = !isRegisterMode,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        isRegisterMode = false
+                        localError = null
+                        viewModel.authErrorMessage = null
+                    }
+                    SubTabPill(
+                        text = "Crear cuenta",
+                        isSelected = isRegisterMode,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        isRegisterMode = true
+                        localError = null
+                        viewModel.authErrorMessage = null
+                    }
+                }
+
+                OutlinedTextField(
+                    value = emailInput,
+                    onValueChange = {
+                        emailInput = it
+                        localError = null
+                        viewModel.authErrorMessage = null
+                    },
+                    label = { Text("Correo electrónico") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_email_input")
+                )
+
+                if (isRegisterMode) {
+                    OutlinedTextField(
+                        value = displayNameInput,
+                        onValueChange = { displayNameInput = it },
+                        label = { Text("Nombre (opcional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                OutlinedTextField(
+                    value = passwordInput,
+                    onValueChange = {
+                        passwordInput = it
+                        localError = null
+                        viewModel.authErrorMessage = null
+                    },
+                    label = { Text("Contraseña") },
+                    singleLine = true,
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    trailingIcon = {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (passwordVisible) "Ocultar contraseña" else "Mostrar contraseña"
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_password_input")
+                )
+
+                if (isRegisterMode) {
+                    OutlinedTextField(
+                        value = confirmPasswordInput,
+                        onValueChange = {
+                            confirmPasswordInput = it
+                            localError = null
+                        },
+                        label = { Text("Confirmar contraseña") },
+                        singleLine = true,
+                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (!displayedError.isNullOrBlank()) {
+                    Text(
+                        text = displayedError,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                OutlinedButton(
+                    onClick = onGoogleSignIn,
+                    enabled = !viewModel.isAuthBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_google_button")
+                ) {
+                    Text("Continuar con Google", fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !viewModel.isAuthBusy,
+                onClick = {
+                    if (isRegisterMode) {
+                        if (passwordInput != confirmPasswordInput) {
+                            localError = "Las contraseñas no coinciden."
+                        } else {
+                            viewModel.registerWithEmail(emailInput, passwordInput, displayNameInput)
+                        }
+                    } else {
+                        viewModel.signInWithEmail(emailInput, passwordInput)
+                    }
+                },
+                modifier = Modifier.testTag("auth_submit_button")
+            ) {
+                Text(if (isRegisterMode) "Crear cuenta" else "Iniciar sesión")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !viewModel.isAuthBusy,
+                onClick = { viewModel.dismissAuthDialog() }
+            ) {
+                Text("Cancelar")
             }
         }
     )
