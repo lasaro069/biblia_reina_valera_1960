@@ -1,5 +1,6 @@
 package com.example.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -9,5 +10,6 @@ data class UserNote(
     val title: String,
     val content: String,
     val timestamp: Long = System.currentTimeMillis(),
-    val linkedScripture: String? = null // e.g. "Juan 3:16"
+    val linkedScripture: String? = null, // e.g. "Juan 3:16"
+    @ColumnInfo(defaultValue = "''") val ownerEmail: String = ""
 )

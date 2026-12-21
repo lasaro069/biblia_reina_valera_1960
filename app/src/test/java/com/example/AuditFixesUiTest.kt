@@ -54,6 +54,8 @@ class AuditFixesUiTest {
         app.getSharedPreferences("bible_settings", Context.MODE_PRIVATE).edit().clear().commit()
         db = Room.inMemoryDatabaseBuilder(app, AppDatabase::class.java)
             .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
             .build()
         repository = BibleRepository(db.bibleDao())
     }
@@ -119,6 +121,12 @@ class AuditFixesUiTest {
     @Test
     fun `audit 02 - completing last day shows Plan completado and allows explicit reset`() {
         val viewModel = createViewModel()
+        viewModel.signInWithGoogleEmail("plan-ui@test.com")
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+            viewModel.isLoggedIn
+        }
+
         repeat(viewModel.readingPlanPaz.size - 1) {
             viewModel.advancePlan()
         }

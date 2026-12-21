@@ -8,6 +8,62 @@ class BibleRepository(private val bibleDao: BibleDao) {
     val allVoiceNotes: Flow<List<VoiceNote>> = bibleDao.getAllVoiceNotes()
     val allSavedQuotes: Flow<List<SavedQuote>> = bibleDao.getAllSavedQuotes()
 
+    suspend fun getAccountByEmail(email: String): UserAccount? {
+        return bibleDao.getAccountByEmail(email)
+    }
+
+    suspend fun insertAccount(account: UserAccount) {
+        bibleDao.insertAccount(account)
+    }
+
+    suspend fun updateAccount(account: UserAccount) {
+        bibleDao.updateAccount(account)
+    }
+
+    fun getUserNotesForOwner(ownerEmail: String): Flow<List<UserNote>> {
+        return bibleDao.getUserNotesForOwner(ownerEmail)
+    }
+
+    suspend fun getUserNotesListForOwner(ownerEmail: String): List<UserNote> {
+        return bibleDao.getUserNotesListForOwner(ownerEmail)
+    }
+
+    fun getVoiceNotesForOwner(ownerEmail: String): Flow<List<VoiceNote>> {
+        return bibleDao.getVoiceNotesForOwner(ownerEmail)
+    }
+
+    suspend fun getVoiceNotesListForOwner(ownerEmail: String): List<VoiceNote> {
+        return bibleDao.getVoiceNotesListForOwner(ownerEmail)
+    }
+
+    fun getSavedQuotesForOwner(ownerEmail: String): Flow<List<SavedQuote>> {
+        return bibleDao.getSavedQuotesForOwner(ownerEmail)
+    }
+
+    suspend fun getSavedQuotesListForOwner(ownerEmail: String): List<SavedQuote> {
+        return bibleDao.getSavedQuotesListForOwner(ownerEmail)
+    }
+
+    suspend fun getLegacyDataCounts(): LegacyDataCounts {
+        return LegacyDataCounts(
+            notesCount = bibleDao.countLegacyUserNotes(),
+            voiceNotesCount = bibleDao.countLegacyVoiceNotes(),
+            quotesCount = bibleDao.countLegacySavedQuotes()
+        )
+    }
+
+    suspend fun claimLegacyData(ownerEmail: String) {
+        bibleDao.claimLegacyDataTransactional(ownerEmail)
+    }
+
+    suspend fun insertRestoredContent(
+        notes: List<UserNote>,
+        quotes: List<SavedQuote>,
+        voiceNotes: List<VoiceNote>
+    ) {
+        bibleDao.insertRestoredContentTransaction(notes, quotes, voiceNotes)
+    }
+
     suspend fun insertUserNote(note: UserNote) {
         bibleDao.insertUserNote(note)
     }
@@ -32,11 +88,11 @@ class BibleRepository(private val bibleDao: BibleDao) {
         bibleDao.deleteSavedQuote(quote)
     }
 
-    suspend fun isQuoteSaved(bookName: String, chapter: Int, verseRange: String): Boolean {
-        return bibleDao.isQuoteSaved(bookName, chapter, verseRange)
+    suspend fun isQuoteSaved(ownerEmail: String, bookName: String, chapter: Int, verseRange: String): Boolean {
+        return bibleDao.isQuoteSaved(ownerEmail, bookName, chapter, verseRange)
     }
 
-    suspend fun deleteQuoteByReference(bookName: String, chapter: Int, verseRange: String) {
-        bibleDao.deleteQuoteByReference(bookName, chapter, verseRange)
+    suspend fun deleteQuoteByReference(ownerEmail: String, bookName: String, chapter: Int, verseRange: String) {
+        bibleDao.deleteQuoteByReference(ownerEmail, bookName, chapter, verseRange)
     }
 }

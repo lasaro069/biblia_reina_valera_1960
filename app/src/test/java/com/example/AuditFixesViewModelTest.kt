@@ -53,6 +53,8 @@ class AuditFixesViewModelTest {
         app.getSharedPreferences("bible_settings", Context.MODE_PRIVATE).edit().clear().commit()
         db = Room.inMemoryDatabaseBuilder(app, AppDatabase::class.java)
             .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
             .build()
         repository = BibleRepository(db.bibleDao())
     }
@@ -158,8 +160,11 @@ class AuditFixesViewModelTest {
     }
 
     @Test
-    fun `audit 02 - completing last day persists completion and supports explicit reset`() {
+    fun `audit 02 - completing last day persists completion and supports explicit reset`() = runTest(testDispatcher) {
         val vm = createViewModel()
+        vm.signInWithGoogleEmail("plan@test.com")
+        advanceUntilIdle()
+
         repeat(vm.readingPlanPaz.size - 1) {
             assertTrue(vm.advancePlan())
         }
@@ -179,6 +184,7 @@ class AuditFixesViewModelTest {
 
         // Survives app restart (new ViewModel instance)
         val restartedVm = createViewModel()
+        advanceUntilIdle()
         assertTrue(restartedVm.isPlanCompleted)
         assertEquals(restartedVm.readingPlanPaz.lastIndex, restartedVm.currentPlanDay)
         assertNull(restartedVm.currentPlanEntry)
@@ -190,6 +196,7 @@ class AuditFixesViewModelTest {
         assertEquals(restartedVm.readingPlanPaz[0], restartedVm.currentPlanEntry)
 
         val afterResetVm = createViewModel()
+        advanceUntilIdle()
         assertFalse(afterResetVm.isPlanCompleted)
         assertEquals(0, afterResetVm.currentPlanDay)
     }
