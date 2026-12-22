@@ -80,6 +80,10 @@ class BibleRepository(private val bibleDao: BibleDao) {
         bibleDao.deleteVoiceNote(voiceNote)
     }
 
+    suspend fun countOtherVoiceNotesUsingFile(filePath: String, excludeId: Int): Int {
+        return bibleDao.countVoiceNotesReferencingFile(filePath, excludeId)
+    }
+
     suspend fun insertSavedQuote(quote: SavedQuote) {
         bibleDao.insertSavedQuote(quote)
     }

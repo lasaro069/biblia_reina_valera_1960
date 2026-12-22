@@ -39,7 +39,8 @@ class BibleViewModel internal constructor(
     private val fileExistsChecker: (File) -> Boolean,
     private val fileDeleter: (File) -> Boolean,
     repositoryOverride: BibleRepository?,
-    private val filesDirOverride: File? = null
+    private val filesDirOverride: File? = null,
+    private val audioFileValidator: (File) -> Boolean = { file -> defaultHasAudioTrack(file) }
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application = application,
@@ -64,6 +65,18 @@ class BibleViewModel internal constructor(
         private const val PREF_PLAN_COMPLETED = "plan_paz_completed"
         private const val COLOMBIA_TIMEZONE_ID = "America/Bogota"
         private const val VERSE_ROLLOVER_HOUR = 7
+
+        internal fun defaultHasAudioTrack(file: File): Boolean {
+            val reader = android.media.MediaMetadataRetriever()
+            return try {
+                reader.setDataSource(file.absolutePath)
+                reader.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+            } catch (_: Exception) {
+                false
+            } finally {
+                runCatching { reader.release() }
+            }
+        }
     }
 
     private val repository: BibleRepository =
@@ -813,13 +826,20 @@ class BibleViewModel internal constructor(
         if (path != null && !email.isNullOrBlank()) {
             viewModelScope.launch {
                 val finalTitle = title.ifBlank { "Reflexión del ${getCurrentDateString()}" }
+                val fileSha256 = withContext(ioDispatcher) {
+                    val file = File(path)
+                    if (file.isFile && file.length() > 0L) {
+                        runCatching { AccountBackupManager.sha256Hex(file) }.getOrDefault("")
+                    } else ""
+                }
                 repository.insertVoiceNote(
                     VoiceNote(
                         title = finalTitle,
                         filePath = path,
                         durationSecs = duration,
                         timestamp = clock(),
-                        ownerEmail = email
+                        ownerEmail = email,
+                        audioSha256 = fileSha256
                     )
                 )
                 scheduleLocalBackupSnapshot()
@@ -892,11 +912,17 @@ class BibleViewModel internal constructor(
 
             val deletedFromDisk = withContext(ioDispatcher) {
                 try {
-                    val file = File(voiceNote.filePath)
-                    if (!fileExistsChecker(file)) {
+                    val otherRefs = repository.countOtherVoiceNotesUsingFile(voiceNote.filePath, voiceNote.id)
+                    if (otherRefs > 0) {
+                        // Another voice note still references this file; only remove the DB row.
                         true
                     } else {
-                        fileDeleter(file)
+                        val file = File(voiceNote.filePath)
+                        if (!fileExistsChecker(file)) {
+                            true
+                        } else {
+                            fileDeleter(file)
+                        }
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -971,26 +997,80 @@ class BibleViewModel internal constructor(
     }
 
     // --- Account Backup & Restore ---
+    private data class BuiltBackupPayload(
+        val payload: AccountBackupPayload,
+        val audioFiles: List<Pair<String, File>>,
+        val missingAudioTitles: List<String>,
+        val hashMismatchAudioTitles: List<String>,
+        val hashMismatchAudioCount: Int
+    )
+
     private suspend fun buildAccountBackupPayload(
         email: String,
         includeOnlyExistingAudios: Boolean = false
-    ): Pair<AccountBackupPayload, List<String>> {
+    ): BuiltBackupPayload {
         val account = withContext(ioDispatcher) { repository.getAccountByEmail(email) }
         val notes = withContext(ioDispatcher) { repository.getUserNotesListForOwner(email) }
         val voices = withContext(ioDispatcher) { repository.getVoiceNotesListForOwner(email) }
         val quotes = withContext(ioDispatcher) { repository.getSavedQuotesListForOwner(email) }
         val missingAudioTitles = mutableListOf<String>()
-        val includedVoices = if (includeOnlyExistingAudios) {
-            voices.filter { voice ->
-                val exists = fileExistsChecker(File(voice.filePath))
-                if (!exists) {
+        val hashMismatchAudioTitles = mutableListOf<String>()
+        var hashMismatchAudioCount = 0
+        val audioFiles = mutableListOf<Pair<String, File>>()
+        val voiceEntries = mutableListOf<VoiceNoteBackupEntry>()
+
+        if (includeOnlyExistingAudios) {
+            for (voice in voices) {
+                val file = File(voice.filePath)
+                if (!fileExistsChecker(file) || !file.isFile || file.length() == 0L) {
                     missingAudioTitles.add(voice.title)
+                    continue
                 }
-                exists
+                val actualHash = withContext(ioDispatcher) {
+                    runCatching { AccountBackupManager.sha256Hex(file) }.getOrNull()
+                }
+                if (actualHash == null) {
+                    missingAudioTitles.add(voice.title)
+                    continue
+                }
+                val storedHash = voice.audioSha256.trim().lowercase().ifBlank { null }
+                if (storedHash != null && storedHash != actualHash) {
+                    hashMismatchAudioCount++
+                    hashMismatchAudioTitles.add(voice.title)
+                    continue
+                }
+                voiceEntries.add(
+                    VoiceNoteBackupEntry(
+                        title = voice.title,
+                        audioEntryName = file.name,
+                        durationSecs = voice.durationSecs,
+                        timestamp = voice.timestamp,
+                        audioSha256 = actualHash
+                    )
+                )
+                audioFiles.add(file.name to file)
             }
         } else {
-            voices
+            for (voice in voices) {
+                val file = File(voice.filePath)
+                val storedHash = voice.audioSha256.trim().lowercase().ifBlank { null }
+                val resolvedHash = storedHash ?: withContext(ioDispatcher) {
+                    if (file.isFile && file.length() > 0L) {
+                        runCatching { AccountBackupManager.sha256Hex(file) }.getOrDefault("")
+                    } else ""
+                }.ifBlank { null }
+                voiceEntries.add(
+                    VoiceNoteBackupEntry(
+                        title = voice.title,
+                        audioEntryName = file.name,
+                        durationSecs = voice.durationSecs,
+                        timestamp = voice.timestamp,
+                        audioSha256 = resolvedHash
+                    )
+                )
+            }
         }
+
         val now = clock()
         val payload = AccountBackupPayload(
             schemaVersion = AccountBackupManager.SUPPORTED_SCHEMA_VERSION,
@@ -1009,16 +1089,15 @@ class BibleViewModel internal constructor(
             ),
             userNotes = notes,
             savedQuotes = quotes,
-            voiceNotes = includedVoices.map { voice ->
-                VoiceNoteBackupEntry(
-                    title = voice.title,
-                    audioEntryName = File(voice.filePath).name,
-                    durationSecs = voice.durationSecs,
-                    timestamp = voice.timestamp
-                )
-            }
+            voiceNotes = voiceEntries
         )
-        return payload to missingAudioTitles
+        return BuiltBackupPayload(
+            payload = payload,
+            audioFiles = audioFiles,
+            missingAudioTitles = missingAudioTitles,
+            hashMismatchAudioTitles = hashMismatchAudioTitles.distinct(),
+            hashMismatchAudioCount = hashMismatchAudioCount
+        )
     }
 
     fun scheduleLocalBackupSnapshot() {
@@ -1026,14 +1105,14 @@ class BibleViewModel internal constructor(
         backupJob?.cancel()
         backupJob = viewModelScope.launch {
             try {
-                val (payload, _) = buildAccountBackupPayload(email, includeOnlyExistingAudios = false)
+                val built = buildAccountBackupPayload(email, includeOnlyExistingAudios = false)
                 withContext(ioDispatcher) {
-                    AccountBackupManager.writeLocalSnapshot(storageFilesDir, payload)
+                    AccountBackupManager.writeLocalSnapshot(storageFilesDir, built.payload)
                 }
-                lastAutoBackupTimestamp = payload.exportedAt
+                lastAutoBackupTimestamp = built.payload.exportedAt
                 lastAutoBackupError = null
                 prefs.edit()
-                    .putLong(accountKey(email, "last_auto_backup_at"), payload.exportedAt)
+                    .putLong(accountKey(email, "last_auto_backup_at"), built.payload.exportedAt)
                     .remove(accountKey(email, "last_auto_backup_error"))
                     .apply()
             } catch (e: CancellationException) {
@@ -1050,26 +1129,21 @@ class BibleViewModel internal constructor(
     suspend fun exportAccountBackupDetailedToStream(outputStream: OutputStream): BackupExportSummary {
         val email = currentUserEmail
             ?: throw IllegalStateException("Debes iniciar sesión para exportar un respaldo.")
-        val (payload, missingAudioTitles) = buildAccountBackupPayload(email, includeOnlyExistingAudios = true)
-        val voices = withContext(ioDispatcher) { repository.getVoiceNotesListForOwner(email) }
-        val audioFiles = voices
-            .filter { fileExistsChecker(File(it.filePath)) }
-            .map { voice ->
-                val file = File(voice.filePath)
-                file.name to file
-            }
+        val built = buildAccountBackupPayload(email, includeOnlyExistingAudios = true)
         val exportedAudios = withContext(ioDispatcher) {
-            AccountBackupManager.exportBackupZip(outputStream, payload, audioFiles)
+            AccountBackupManager.exportBackupZip(outputStream, built.payload, built.audioFiles)
         }
-        lastZipExportTimestamp = payload.exportedAt
+        lastZipExportTimestamp = built.payload.exportedAt
         lastZipExportError = null
         prefs.edit()
-            .putLong(accountKey(email, "last_zip_export_at"), payload.exportedAt)
+            .putLong(accountKey(email, "last_zip_export_at"), built.payload.exportedAt)
             .remove(accountKey(email, "last_zip_export_error"))
             .apply()
         return BackupExportSummary(
             exportedAudios = exportedAudios,
-            missingAudioTitles = missingAudioTitles
+            missingAudioTitles = built.missingAudioTitles,
+            hashMismatchAudioTitles = built.hashMismatchAudioTitles,
+            hashMismatchAudioCount = built.hashMismatchAudioCount
         )
     }
 
@@ -1088,10 +1162,18 @@ class BibleViewModel internal constructor(
                         ?: throw IllegalStateException("No se pudo abrir el archivo de destino.")
                     out.use { exportAccountBackupDetailedToStream(it) }
                 }
-                backupStatusMessage = if (summary.missingAudioTitles.isEmpty()) {
+                val warningParts = buildList {
+                    if (summary.missingAudioTitles.isNotEmpty()) {
+                        add("faltan ${summary.missingAudioTitles.size} (${summary.missingAudioTitles.joinToString(", ")})")
+                    }
+                    if (summary.hashMismatchAudioCount > 0) {
+                        add("${summary.hashMismatchAudioCount} audios alterados omitidos (${summary.hashMismatchAudioTitles.joinToString(", ")})")
+                    }
+                }
+                backupStatusMessage = if (warningParts.isEmpty()) {
                     "Respaldo ZIP exportado con éxito (${summary.exportedAudios} audios incluidos)."
                 } else {
-                    "Respaldo ZIP exportado con avisos: ${summary.exportedAudios} audios incluidos; faltan ${summary.missingAudioTitles.size} (${summary.missingAudioTitles.joinToString(", ")})."
+                    "Respaldo ZIP exportado con avisos: ${summary.exportedAudios} audios incluidos; ${warningParts.joinToString("; ")}."
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -1105,23 +1187,24 @@ class BibleViewModel internal constructor(
         }
     }
 
-    private data class AudioOperation(val entry: VoiceNoteBackupEntry, val file: File, val repairId: Int?)
+    private data class AudioOperation(
+        val entry: VoiceNoteBackupEntry,
+        val file: File,
+        val repairId: Int?,
+        val contentSha256: String
+    )
     private data class RestorePlan(
-        val notes: List<UserNote>, val quotes: List<SavedQuote>,
-        val audio: List<AudioOperation>, val skipped: Int
+        val notes: List<UserNote>,
+        val quotes: List<SavedQuote>,
+        val audio: List<AudioOperation>,
+        val skipped: Int,
+        val invalidAudioTitles: List<String>,
+        val invalidAudioCount: Int,
+        val hashMismatchAudioTitles: List<String> = emptyList(),
+        val hashMismatchAudioCount: Int = hashMismatchAudioTitles.size
     )
 
-    private fun hasAudioTrack(file: File): Boolean {
-        val reader = android.media.MediaMetadataRetriever()
-        return try {
-            reader.setDataSource(file.absolutePath)
-            reader.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
-        } catch (_: Exception) {
-            false
-        } finally {
-            runCatching { reader.release() }
-        }
-    }
+    private fun hasAudioTrack(file: File): Boolean = audioFileValidator(file)
 
     private suspend fun planRestore(email: String, staged: StagedBackup) = withContext(ioDispatcher) {
         val payload = staged.payload
@@ -1132,32 +1215,83 @@ class BibleViewModel internal constructor(
             .map { Triple(it.bookName, it.chapter, it.verseRange) }.toMutableSet()
         val quotes = payload.savedQuotes.filter { quoteKeys.add(Triple(it.bookName, it.chapter, it.verseRange)) }
             .map { it.copy(id = 0, ownerEmail = email) }
-        val existing = repository.getVoiceNotesListForOwner(email)
-            .associateBy { Triple(it.title, it.durationSecs, it.timestamp) }
-        val seen = mutableSetOf<Triple<String, Int, Long>>()
+
+        val existingByKey = repository.getVoiceNotesListForOwner(email)
+            .groupBy { Triple(it.title, it.durationSecs, it.timestamp) }
+
+        // Track valid content hashes already present in DB or already planned in this ZIP.
+        val knownValidHashesByKey = mutableMapOf<Triple<String, Int, Long>, MutableSet<String>>()
+        val brokenNotesByKey = mutableMapOf<Triple<String, Int, Long>, MutableList<VoiceNote>>()
+        for ((key, list) in existingByKey) {
+            for (note in list) {
+                val local = File(note.filePath)
+                if (local.isFile && local.length() > 0L && hasAudioTrack(local)) {
+                    val localHash = AccountBackupManager.sha256Hex(local)
+                    knownValidHashesByKey.getOrPut(key) { mutableSetOf() }.add(localHash)
+                } else {
+                    brokenNotesByKey.getOrPut(key) { mutableListOf() }.add(note)
+                }
+            }
+        }
+
         val audio = mutableListOf<AudioOperation>()
+        val invalidAudioTitles = mutableListOf<String>()
+        var invalidAudioCount = 0
+        val hashMismatchAudioTitles = mutableListOf<String>()
+        var hashMismatchAudioCount = 0
         var skipped = payload.userNotes.size - notes.size + payload.savedQuotes.size - quotes.size
+
         for (voice in payload.voiceNotes) {
             val file = staged.stagedAudioFilesByEntryName[voice.audioEntryName] ?: continue
             if (!file.isFile || file.length() == 0L) continue
+
+            val incomingHash = AccountBackupManager.sha256Hex(file)
+            val declaredHash = voice.audioSha256?.trim()?.lowercase()?.ifBlank { null }
+            if (declaredHash != null && declaredHash != incomingHash) {
+                hashMismatchAudioCount++
+                hashMismatchAudioTitles.add(voice.title)
+                continue
+            }
+
+            // M1: Reject non-audio/corrupt files before counting, repairing, or copying.
+            // Count every omitted corrupt entry (not deduplicated by title).
+            if (!hasAudioTrack(file)) {
+                invalidAudioCount++
+                invalidAudioTitles.add(voice.title)
+                continue
+            }
+
             val key = Triple(voice.title, voice.durationSecs, voice.timestamp)
-            if (!seen.add(key)) {
+            val knownHashes = knownValidHashesByKey.getOrPut(key) { mutableSetOf() }
+
+            // A2: Only skip when BOTH metadata key AND audio content hash match.
+            if (incomingHash in knownHashes) {
                 skipped++
                 continue
             }
-            val old = existing[key]
-            if (old != null) {
-                val local = File(old.filePath)
-                if (local.isFile && local.length() > 0 &&
-                    (AccountBackupManager.sha256Hex(local) == AccountBackupManager.sha256Hex(file) ||
-                        hasAudioTrack(local) || !hasAudioTrack(file))) {
-                    skipped++
-                    continue
-                }
-            }
-            audio.add(AudioOperation(voice, file, old?.id))
+
+            // v5 Alta: Only automatically repair a missing/broken note when its stored SHA-256
+            // proves it is the EXACT same recording. Never hijack a missing note with a different audio.
+            val repairCandidates = brokenNotesByKey[key]
+            val matchedIndex = repairCandidates?.indexOfFirst {
+                it.audioSha256.isNotEmpty() && it.audioSha256.equals(incomingHash, ignoreCase = true)
+            } ?: -1
+            val repairTarget = if (matchedIndex >= 0) repairCandidates?.removeAt(matchedIndex) else null
+
+            knownHashes.add(incomingHash)
+            audio.add(AudioOperation(voice, file, repairTarget?.id, incomingHash))
         }
-        RestorePlan(notes, quotes, audio, skipped)
+
+        RestorePlan(
+            notes = notes,
+            quotes = quotes,
+            audio = audio,
+            skipped = skipped,
+            invalidAudioTitles = invalidAudioTitles.distinct(),
+            invalidAudioCount = invalidAudioCount,
+            hashMismatchAudioTitles = hashMismatchAudioTitles.distinct(),
+            hashMismatchAudioCount = hashMismatchAudioCount
+        )
     }
 
     internal suspend fun buildRestorePreview(email: String, staged: StagedBackup): PendingBackupRestorePreview {
@@ -1172,6 +1306,10 @@ class BibleViewModel internal constructor(
             newVoiceNotesCount = plan.audio.count { it.repairId == null },
             newQuotesCount = plan.quotes.size,
             missingAudioTitles = staged.missingAudioTitles,
+            invalidAudioTitles = plan.invalidAudioTitles,
+            invalidAudioCount = plan.invalidAudioCount,
+            hashMismatchAudioTitles = plan.hashMismatchAudioTitles,
+            hashMismatchAudioCount = plan.hashMismatchAudioCount,
             backupPlanDay = payload.settings.currentPlanDay.coerceIn(0, readingPlanPaz.lastIndex),
             currentPlanDay = currentPlanDay,
             backupPlanCompleted = payload.settings.isPlanCompleted,
@@ -1192,15 +1330,27 @@ class BibleViewModel internal constructor(
         val notesToInsert = plan.notes
         val quotesToInsert = plan.quotes
         val perAccountDir = AccountBackupManager.accountAudioDir(storageFilesDir, email)
+        val reservedPaths = withContext(ioDispatcher) {
+            repository.getVoiceNotesListForOwner(email).map { it.filePath }.toMutableSet()
+        }
         val createdAudioFiles = mutableListOf<File>()
         val voicesToInsert = mutableListOf<VoiceNote>()
         var audiosRestored = 0
 
         try {
-            for ((voice, tempFile, repairId) in plan.audio) {
+            for ((voice, tempFile, repairId, contentSha256) in plan.audio) {
+                // A1 & v5 Alta: Always assign an independent file path per voice note and never write
+                // over a path already referenced by another (even currently missing) voice note row.
                 val (destFile, wasCreated) = withContext(ioDispatcher) {
-                    AccountBackupManager.copyAudioFileSafely(tempFile, voice.audioEntryName, perAccountDir)
+                    AccountBackupManager.copyAudioFileSafely(
+                        tempFile = tempFile,
+                        entryName = voice.audioEntryName,
+                        targetDir = perAccountDir,
+                        reuseIfContentMatches = false,
+                        reservedPaths = reservedPaths
+                    )
                 }
+                reservedPaths.add(destFile.absolutePath)
                 if (wasCreated) {
                     createdAudioFiles.add(destFile)
                 }
@@ -1212,7 +1362,8 @@ class BibleViewModel internal constructor(
                         filePath = destFile.absolutePath,
                         durationSecs = voice.durationSecs,
                         timestamp = voice.timestamp,
-                        ownerEmail = email
+                        ownerEmail = email,
+                        audioSha256 = contentSha256
                     )
                 )
             }
@@ -1257,18 +1408,30 @@ class BibleViewModel internal constructor(
             audiosRestored = audiosRestored,
             exportedAt = payload.exportedAt,
             missingAudioTitles = staged.missingAudioTitles,
-            repairedAudios = plan.audio.count { it.repairId != null }
+            repairedAudios = plan.audio.count { it.repairId != null },
+            invalidAudioTitles = plan.invalidAudioTitles,
+            invalidAudioCount = plan.invalidAudioCount,
+            hashMismatchAudioTitles = plan.hashMismatchAudioTitles,
+            hashMismatchAudioCount = plan.hashMismatchAudioCount
         )
     }
 
     suspend fun importAccountBackupFromStream(
         inputStream: InputStream,
-        applySettings: Boolean = true
+        applySettings: Boolean = true,
+        limits: BackupImportLimits = BackupImportLimits()
     ): BackupRestoreSummary {
         val email = currentUserEmail
             ?: throw IllegalStateException("Debes iniciar sesión para restaurar un respaldo.")
         val staged = withContext(ioDispatcher) {
-            AccountBackupManager.stageBackupZip(inputStream, email, storageFilesDir)
+            val ctx = currentCoroutineContext()
+            AccountBackupManager.stageBackupZip(
+                inputStream = inputStream,
+                expectedEmail = email,
+                audioRootDir = storageFilesDir,
+                limits = limits,
+                checkActive = { ctx.ensureActive() }
+            )
         }
         try {
             return applyStagedBackup(email, staged, applySettings = applySettings)
@@ -1285,14 +1448,25 @@ class BibleViewModel internal constructor(
             var staged: StagedBackup? = null
             try {
                 staged = withContext(ioDispatcher) {
+                    val ctx = currentCoroutineContext()
                     val input = getApplication<Application>().contentResolver.openInputStream(uri)
                         ?: throw IllegalStateException("No se pudo abrir el archivo de respaldo.")
-                    input.use { AccountBackupManager.stageBackupZip(it, email, storageFilesDir) }
+                    input.use {
+                        AccountBackupManager.stageBackupZip(
+                            inputStream = it,
+                            expectedEmail = email,
+                            audioRootDir = storageFilesDir,
+                            checkActive = { ctx.ensureActive() }
+                        )
+                    }
                 }
                 val preview = buildRestorePreview(email, staged)
                 pendingBackupRestore?.stagedBackup?.cleanup()
                 pendingBackupRestore = preview
                 staged = null
+            } catch (e: CancellationException) {
+                staged?.cleanup()
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
                 staged?.cleanup()
@@ -1314,10 +1488,21 @@ class BibleViewModel internal constructor(
                     staged = preview.stagedBackup,
                     applySettings = applySettings
                 )
-                backupStatusMessage = if (summary.missingAudioTitles.isEmpty()) {
+                val warningParts = buildList {
+                    if (summary.missingAudioTitles.isNotEmpty()) {
+                        add("faltan ${summary.missingAudioTitles.size} audios (${summary.missingAudioTitles.joinToString(", ")})")
+                    }
+                    if (summary.invalidAudioCount > 0) {
+                        add("${summary.invalidAudioCount} archivos dañados omitidos (${summary.invalidAudioTitles.joinToString(", ")})")
+                    }
+                    if (summary.hashMismatchAudioCount > 0) {
+                        add("${summary.hashMismatchAudioCount} audios con huella distinta omitidos (${summary.hashMismatchAudioTitles.joinToString(", ")})")
+                    }
+                }
+                backupStatusMessage = if (warningParts.isEmpty()) {
                     "Respaldo restaurado: ${summary.notesRestored} notas, ${summary.voiceNotesRestored} audios (${summary.repairedAudios} reparados), ${summary.quotesRestored} citas."
                 } else {
-                    "Restauración parcial: ${summary.notesRestored} notas, ${summary.voiceNotesRestored} audios (${summary.repairedAudios} reparados), ${summary.quotesRestored} citas. Faltan ${summary.missingAudioTitles.size} audios (${summary.missingAudioTitles.joinToString(", ")})."
+                    "Restauración parcial: ${summary.notesRestored} notas, ${summary.voiceNotesRestored} audios (${summary.repairedAudios} reparados), ${summary.quotesRestored} citas. Avisos: ${warningParts.joinToString("; ")}."
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -1333,6 +1518,13 @@ class BibleViewModel internal constructor(
         val preview = pendingBackupRestore ?: return
         pendingBackupRestore = null
         preview.stagedBackup.cleanup()
+    }
+
+    override fun onCleared() {
+        backupJob?.cancel()
+        pendingBackupRestore?.stagedBackup?.cleanup()
+        pendingBackupRestore = null
+        super.onCleared()
     }
 
     // --- Search Logic & Advanced Queries ---
@@ -1437,6 +1629,10 @@ data class PendingBackupRestorePreview(
     val newVoiceNotesCount: Int,
     val newQuotesCount: Int,
     val missingAudioTitles: List<String>,
+    val invalidAudioTitles: List<String> = emptyList(),
+    val invalidAudioCount: Int = invalidAudioTitles.size,
+    val hashMismatchAudioTitles: List<String> = emptyList(),
+    val hashMismatchAudioCount: Int = hashMismatchAudioTitles.size,
     val backupPlanDay: Int,
     val currentPlanDay: Int,
     val backupPlanCompleted: Boolean,

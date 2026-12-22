@@ -11,5 +11,6 @@ data class VoiceNote(
     val filePath: String,
     val durationSecs: Int,
     val timestamp: Long = System.currentTimeMillis(),
-    @ColumnInfo(defaultValue = "''") val ownerEmail: String = ""
+    @ColumnInfo(defaultValue = "''") val ownerEmail: String = "",
+    @ColumnInfo(defaultValue = "''") val audioSha256: String = ""
 )

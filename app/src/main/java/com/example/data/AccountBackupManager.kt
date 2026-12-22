@@ -112,7 +112,8 @@ data class VoiceNoteBackupEntry(
     val title: String,
     val audioEntryName: String,
     val durationSecs: Int,
-    val timestamp: Long
+    val timestamp: Long,
+    val audioSha256: String? = null
 )
 
 data class AccountBackupPayload(
@@ -134,12 +135,18 @@ data class BackupRestoreSummary(
     val audiosRestored: Int,
     val exportedAt: Long,
     val missingAudioTitles: List<String> = emptyList(),
-    val repairedAudios: Int = 0
+    val repairedAudios: Int = 0,
+    val invalidAudioTitles: List<String> = emptyList(),
+    val invalidAudioCount: Int = invalidAudioTitles.size,
+    val hashMismatchAudioTitles: List<String> = emptyList(),
+    val hashMismatchAudioCount: Int = hashMismatchAudioTitles.size
 )
 
 data class BackupExportSummary(
     val exportedAudios: Int,
-    val missingAudioTitles: List<String> = emptyList()
+    val missingAudioTitles: List<String> = emptyList(),
+    val hashMismatchAudioTitles: List<String> = emptyList(),
+    val hashMismatchAudioCount: Int = hashMismatchAudioTitles.size
 )
 
 data class StagedBackup(
@@ -158,6 +165,27 @@ data class ImportedBackup(
     val restoredAudioPathsByEntryName: Map<String, String>,
     val missingAudioTitles: List<String> = emptyList()
 )
+
+data class BackupImportLimits(
+    val maxEntries: Int = DEFAULT_MAX_ZIP_ENTRIES,
+    val maxJsonBytes: Long = DEFAULT_MAX_JSON_BYTES,
+    val maxAudioEntryBytes: Long = DEFAULT_MAX_AUDIO_ENTRY_BYTES,
+    val maxTotalUncompressedBytes: Long = DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES
+) {
+    init {
+        require(maxEntries > 0) { "maxEntries debe ser mayor que 0" }
+        require(maxJsonBytes > 0L) { "maxJsonBytes debe ser mayor que 0" }
+        require(maxAudioEntryBytes > 0L) { "maxAudioEntryBytes debe ser mayor que 0" }
+        require(maxTotalUncompressedBytes > 0L) { "maxTotalUncompressedBytes debe ser mayor que 0" }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_ZIP_ENTRIES = 500
+        const val DEFAULT_MAX_JSON_BYTES = 5L * 1024 * 1024
+        const val DEFAULT_MAX_AUDIO_ENTRY_BYTES = 50L * 1024 * 1024
+        const val DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES = 250L * 1024 * 1024
+    }
+}
 
 object AccountBackupManager {
     const val SUPPORTED_SCHEMA_VERSION = 1
@@ -199,7 +227,9 @@ object AccountBackupManager {
     fun copyAudioFileSafely(
         tempFile: File,
         entryName: String,
-        targetDir: File
+        targetDir: File,
+        reuseIfContentMatches: Boolean = true,
+        reservedPaths: Set<String> = emptySet()
     ): Pair<File, Boolean> {
         if (!targetDir.exists()) {
             targetDir.mkdirs()
@@ -214,8 +244,8 @@ object AccountBackupManager {
             throw SecurityException("Ruta destino fuera del directorio permitido: $safeName")
         }
 
-        if (candidate.exists()) {
-            if (sha256Hex(candidate) == tempHash) {
+        if (candidate.exists() || candidate.absolutePath in reservedPaths) {
+            if (reuseIfContentMatches && candidate.exists() && sha256Hex(candidate) == tempHash) {
                 // Identical audio already exists; reuse without overwriting.
                 return candidate to false
             }
@@ -230,8 +260,8 @@ object AccountBackupManager {
                 if (!candidate.canonicalPath.startsWith(canonicalRoot)) {
                     throw SecurityException("Ruta destino fuera del directorio permitido: ${candidate.name}")
                 }
-                if (!candidate.exists()) break
-                if (sha256Hex(candidate) == tempHash) {
+                if (!candidate.exists() && candidate.absolutePath !in reservedPaths) break
+                if (reuseIfContentMatches && candidate.exists() && sha256Hex(candidate) == tempHash) {
                     return candidate to false
                 }
                 attempt++
@@ -299,10 +329,41 @@ object AccountBackupManager {
         return exportedAudioCount
     }
 
+    private fun copyWithLimit(
+        input: InputStream,
+        output: OutputStream,
+        maxEntryBytes: Long,
+        remainingTotalBytes: Long,
+        entryLabel: String,
+        checkActive: () -> Unit
+    ): Long {
+        val buffer = ByteArray(8192)
+        var entryBytes = 0L
+        while (true) {
+            checkActive()
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedException("Importación cancelada.")
+            }
+            val read = input.read(buffer)
+            if (read < 0) break
+            entryBytes += read
+            if (entryBytes > maxEntryBytes) {
+                throw IllegalArgumentException("La entrada \"$entryLabel\" excede el tamaño máximo permitido.")
+            }
+            if (entryBytes > remainingTotalBytes) {
+                throw IllegalArgumentException("El respaldo descomprimido excede el tamaño total máximo permitido.")
+            }
+            output.write(buffer, 0, read)
+        }
+        return entryBytes
+    }
+
     fun stageBackupZip(
         inputStream: InputStream,
         expectedEmail: String,
-        audioRootDir: File
+        audioRootDir: File,
+        limits: BackupImportLimits = BackupImportLimits(),
+        checkActive: () -> Unit = {}
     ): StagedBackup {
         if (!audioRootDir.exists()) {
             audioRootDir.mkdirs()
@@ -313,15 +374,36 @@ object AccountBackupManager {
         try {
             var rawJson: String? = null
             val stagedAudioFiles = mutableMapOf<String, File>()
+            var entryCount = 0
+            var totalUncompressedBytes = 0L
 
             ZipInputStream(inputStream.buffered()).use { zipIn ->
                 var entry = zipIn.nextEntry
                 while (entry != null) {
+                    checkActive()
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("Importación cancelada.")
+                    }
+                    entryCount++
+                    if (entryCount > limits.maxEntries) {
+                        throw IllegalArgumentException("El respaldo contiene demasiadas entradas (máximo ${limits.maxEntries}).")
+                    }
                     if (!entry.isDirectory) {
                         when {
                             entry.name == BACKUP_JSON_ENTRY -> {
+                                if (rawJson != null) {
+                                    throw IllegalArgumentException("El respaldo contiene múltiples archivos backup.json.")
+                                }
                                 val buffer = ByteArrayOutputStream()
-                                zipIn.copyTo(buffer)
+                                val entryBytes = copyWithLimit(
+                                    input = zipIn,
+                                    output = buffer,
+                                    maxEntryBytes = limits.maxJsonBytes,
+                                    remainingTotalBytes = limits.maxTotalUncompressedBytes - totalUncompressedBytes,
+                                    entryLabel = BACKUP_JSON_ENTRY,
+                                    checkActive = checkActive
+                                )
+                                totalUncompressedBytes += entryBytes
                                 rawJson = buffer.toString(Charsets.UTF_8.name())
                             }
                             entry.name.startsWith(AUDIO_ENTRY_PREFIX) -> {
@@ -331,10 +413,21 @@ object AccountBackupManager {
                                 }
                                 val safeName = sanitizeEntryFileName(relativePart)
                                     ?: throw SecurityException("Nombre de archivo inválido en el respaldo: ${entry.name}")
-                                val tempFile = File(tempDir, safeName)
-                                tempFile.outputStream().use { out ->
-                                    zipIn.copyTo(out)
+                                if (stagedAudioFiles.containsKey(safeName)) {
+                                    throw IllegalArgumentException("El respaldo contiene archivos de audio duplicados: $safeName")
                                 }
+                                val tempFile = File(tempDir, safeName)
+                                val entryBytes = tempFile.outputStream().use { out ->
+                                    copyWithLimit(
+                                        input = zipIn,
+                                        output = out,
+                                        maxEntryBytes = limits.maxAudioEntryBytes,
+                                        remainingTotalBytes = limits.maxTotalUncompressedBytes - totalUncompressedBytes,
+                                        entryLabel = entry.name,
+                                        checkActive = checkActive
+                                    )
+                                }
+                                totalUncompressedBytes += entryBytes
                                 stagedAudioFiles[safeName] = tempFile
                             }
                         }
@@ -374,18 +467,20 @@ object AccountBackupManager {
                 stagedAudioFilesByEntryName = stagedAudioFiles,
                 missingAudioTitles = missingAudioTitles
             )
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             tempDir.deleteRecursively()
-            throw e
+            throw t
         }
     }
 
     fun importBackupZip(
         inputStream: InputStream,
         expectedEmail: String,
-        audioTargetDir: File
+        audioTargetDir: File,
+        limits: BackupImportLimits = BackupImportLimits(),
+        checkActive: () -> Unit = {}
     ): ImportedBackup {
-        val staged = stageBackupZip(inputStream, expectedEmail, audioTargetDir)
+        val staged = stageBackupZip(inputStream, expectedEmail, audioTargetDir, limits, checkActive)
         val perAccountDir = accountAudioDir(audioTargetDir, expectedEmail)
         val createdFiles = mutableListOf<File>()
         try {
@@ -402,9 +497,9 @@ object AccountBackupManager {
                 restoredAudioPathsByEntryName = restoredPaths,
                 missingAudioTitles = staged.missingAudioTitles
             )
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             createdFiles.forEach { it.delete() }
-            throw e
+            throw t
         } finally {
             staged.cleanup()
         }
@@ -469,6 +564,9 @@ object AccountBackupManager {
                         put("audioEntryName", voice.audioEntryName)
                         put("durationSecs", voice.durationSecs)
                         put("timestamp", voice.timestamp)
+                        if (!voice.audioSha256.isNullOrBlank()) {
+                            put("audioSha256", voice.audioSha256)
+                        }
                     })
                 }
             })
@@ -519,11 +617,13 @@ object AccountBackupManager {
         val voicesArr = root.optJSONArray("voiceNotes") ?: JSONArray()
         val voiceNotes = List(voicesArr.length()) { index ->
             val item = voicesArr.getJSONObject(index)
+            val rawSha = if (item.isNull("audioSha256")) null else item.optString("audioSha256").trim().lowercase().ifBlank { null }
             VoiceNoteBackupEntry(
                 title = item.getString("title"),
                 audioEntryName = item.getString("audioEntryName"),
                 durationSecs = item.getInt("durationSecs"),
-                timestamp = item.getLong("timestamp")
+                timestamp = item.getLong("timestamp"),
+                audioSha256 = rawSha
             )
         }
 

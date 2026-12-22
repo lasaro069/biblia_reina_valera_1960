@@ -844,6 +844,20 @@ fun BibleApp(viewModel: BibleViewModel) {
                                     color = MaterialTheme.colorScheme.error
                                 )
                             }
+                            if (restorePreview.invalidAudioCount > 0) {
+                                Text(
+                                    text = "Aviso: se omitieron ${restorePreview.invalidAudioCount} archivos de audio dañados (${restorePreview.invalidAudioTitles.joinToString(", ")}).",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            if (restorePreview.hashMismatchAudioCount > 0) {
+                                Text(
+                                    text = "Aviso: se omitieron ${restorePreview.hashMismatchAudioCount} audios cuya huella no coincide con el respaldo (${restorePreview.hashMismatchAudioTitles.joinToString(", ")}).",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
                             HorizontalDivider()
                             val currentPlanLabel = if (restorePreview.currentPlanCompleted) "completado" else "día ${restorePreview.currentPlanDay + 1}"
                             val backupPlanLabel = if (restorePreview.backupPlanCompleted) "completado" else "día ${restorePreview.backupPlanDay + 1}"

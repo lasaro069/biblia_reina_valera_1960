@@ -58,6 +58,9 @@ interface BibleDao {
     @Query("SELECT COUNT(*) FROM voice_notes WHERE ownerEmail = ''")
     suspend fun countLegacyVoiceNotes(): Int
 
+    @Query("SELECT COUNT(*) FROM voice_notes WHERE filePath = :filePath AND id != :excludeId")
+    suspend fun countVoiceNotesReferencingFile(filePath: String, excludeId: Int): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertVoiceNote(voiceNote: VoiceNote): Long
 

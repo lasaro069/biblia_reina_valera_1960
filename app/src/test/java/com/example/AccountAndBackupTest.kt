@@ -8,6 +8,7 @@ import androidx.room.RoomDatabase
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.AccountBackupManager
 import com.example.data.AppDatabase
+import com.example.data.BackupImportLimits
 import com.example.data.BibleBook
 import com.example.data.BibleData
 import com.example.data.BibleRepository
@@ -16,6 +17,7 @@ import com.example.data.SavedQuote
 import com.example.data.UserNote
 import com.example.data.VoiceNote
 import com.example.ui.BibleViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -77,7 +79,8 @@ class AccountAndBackupTest {
 
     private fun createViewModel(
         repo: BibleRepository = repository,
-        filesDir: File = testFilesDir
+        filesDir: File = testFilesDir,
+        audioFileValidator: (File) -> Boolean = { it.isFile && it.length() > 3 }
     ): BibleViewModel {
         return BibleViewModel(
             application = app,
@@ -89,7 +92,8 @@ class AccountAndBackupTest {
             fileExistsChecker = { it.exists() },
             fileDeleter = { it.delete() },
             repositoryOverride = repo,
-            filesDirOverride = filesDir
+            filesDirOverride = filesDir,
+            audioFileValidator = audioFileValidator
         )
     }
 
@@ -271,7 +275,7 @@ class AccountAndBackupTest {
                 .commit()
 
             val migratedDb = Room.databaseBuilder(app, AppDatabase::class.java, dbName)
-                .addMigrations(AppDatabase.MIGRATION_1_2)
+                .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
                 .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
                 .allowMainThreadQueries()
                 .setQueryExecutor { it.run() }
@@ -824,5 +828,732 @@ class AccountAndBackupTest {
 
         assertTrue(vm.searchFailedBooks.contains("Éxodo"))
         assertTrue(vm.searchMatches.any { it.bookName == "Génesis" })
+    }
+
+    @Test
+    fun `v4 A1 - deleting one restored note with identical audio preserves the other and handles legacy shared paths`() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.registerWithEmail("a1@ejemplo.com", "clave1234", "A1")
+        advanceUntilIdle()
+
+        val tone440 = ByteArray(128) { (it % 44).toByte() }
+        fun buildZip(title: String, timestamp: Long, bytes: ByteArray): ByteArray {
+            return ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { z ->
+                    z.putNextEntry(ZipEntry("backup.json"))
+                    z.write(
+                        """
+                        {
+                          "schemaVersion": 1,
+                          "exportedAt": $timestamp,
+                          "email": "a1@ejemplo.com",
+                          "displayName": "A1",
+                          "authProvider": "email",
+                          "settings": {
+                            "readerFontSizeSp": 20.0,
+                            "readerThemeName": "pergamino",
+                            "readerFontFamilyName": "Serif",
+                            "readerIsBold": false,
+                            "currentPlanDay": 0,
+                            "isPlanCompleted": false,
+                            "recentReadings": []
+                          },
+                          "userNotes": [],
+                          "savedQuotes": [],
+                          "voiceNotes": [
+                            { "title": "$title", "audioEntryName": "grabacion.m4a", "durationSecs": 4, "timestamp": $timestamp }
+                          ]
+                        }
+                        """.trimIndent().toByteArray(Charsets.UTF_8)
+                    )
+                    z.closeEntry()
+                    z.putNextEntry(ZipEntry("audio/grabacion.m4a"))
+                    z.write(bytes)
+                    z.closeEntry()
+                }
+            }.toByteArray()
+        }
+
+        // Case 1: Restoring identical audio bytes for two different notes assigns independent files
+        vm.importAccountBackupFromStream(ByteArrayInputStream(buildZip("Nota 1", 1000L, tone440)))
+        vm.importAccountBackupFromStream(ByteArrayInputStream(buildZip("Nota 2", 2000L, tone440)))
+        val voices = repository.getVoiceNotesListForOwner("a1@ejemplo.com")
+        assertEquals(2, voices.size)
+        val n1 = voices.first { it.title == "Nota 1" }
+        val n2 = voices.first { it.title == "Nota 2" }
+        assertNotEquals(n1.filePath, n2.filePath)
+
+        vm.deleteVoiceNote(n1)
+        advanceUntilIdle()
+        assertFalse(File(n1.filePath).exists())
+        assertTrue(File(n2.filePath).exists())
+
+        // Case 2: Legacy shared path already pointing to the same physical file
+        val sharedFile = File(testFilesDir, "legacy_shared.m4a").apply { writeBytes(tone440) }
+        repository.insertVoiceNote(
+            VoiceNote(title = "Compartida 1", filePath = sharedFile.absolutePath, durationSecs = 4, timestamp = 3000L, ownerEmail = "a1@ejemplo.com")
+        )
+        repository.insertVoiceNote(
+            VoiceNote(title = "Compartida 2", filePath = sharedFile.absolutePath, durationSecs = 4, timestamp = 4000L, ownerEmail = "a1@ejemplo.com")
+        )
+        val sharedNotes = repository.getVoiceNotesListForOwner("a1@ejemplo.com").filter { it.filePath == sharedFile.absolutePath }
+        assertEquals(2, sharedNotes.size)
+
+        vm.deleteVoiceNote(sharedNotes[0])
+        advanceUntilIdle()
+        assertTrue("Shared file must remain while another note references it", sharedFile.exists())
+
+        vm.deleteVoiceNote(sharedNotes[1])
+        advanceUntilIdle()
+        assertFalse("Last delete must remove the physical file", sharedFile.exists())
+    }
+
+    @Test
+    fun `v4 A2 - distinct recordings sharing title duration and timestamp are preserved in both orders`() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.registerWithEmail("a2v4@ejemplo.com", "clave1234", "A2V4")
+        advanceUntilIdle()
+
+        val tone440 = ByteArray(128) { (it + 1).toByte() }
+        val tone880 = ByteArray(128) { (it + 55).toByte() }
+        fun buildZip(bytes: ByteArray): ByteArray {
+            return ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { z ->
+                    z.putNextEntry(ZipEntry("backup.json"))
+                    z.write(
+                        """
+                        {
+                          "schemaVersion": 1,
+                          "exportedAt": 1000,
+                          "email": "a2v4@ejemplo.com",
+                          "displayName": "A2V4",
+                          "authProvider": "email",
+                          "settings": {
+                            "readerFontSizeSp": 20.0,
+                            "readerThemeName": "pergamino",
+                            "readerFontFamilyName": "Serif",
+                            "readerIsBold": false,
+                            "currentPlanDay": 0,
+                            "isPlanCompleted": false,
+                            "recentReadings": []
+                          },
+                          "userNotes": [],
+                          "savedQuotes": [],
+                          "voiceNotes": [
+                            { "title": "Misma", "audioEntryName": "grabacion.m4a", "durationSecs": 4, "timestamp": 1000 }
+                          ]
+                        }
+                        """.trimIndent().toByteArray(Charsets.UTF_8)
+                    )
+                    z.closeEntry()
+                    z.putNextEntry(ZipEntry("audio/grabacion.m4a"))
+                    z.write(bytes)
+                    z.closeEntry()
+                }
+            }.toByteArray()
+        }
+
+        val zip440 = buildZip(tone440)
+        val zip880 = buildZip(tone880)
+
+        vm.importAccountBackupFromStream(ByteArrayInputStream(zip440))
+        vm.importAccountBackupFromStream(ByteArrayInputStream(zip880))
+        // Reimport both in reversed order
+        vm.importAccountBackupFromStream(ByteArrayInputStream(zip880))
+        vm.importAccountBackupFromStream(ByteArrayInputStream(zip440))
+
+        val voices = repository.getVoiceNotesListForOwner("a2v4@ejemplo.com")
+        assertEquals(2, voices.size)
+        val hashes = voices.map { AccountBackupManager.sha256Hex(File(it.filePath)) }.toSet()
+        assertEquals(2, hashes.size)
+    }
+
+    @Test
+    fun `v4 M1 - invalid 3-byte audio is rejected on new restore and repair while valid items restore`() = runTest(testDispatcher) {
+        val vm = createViewModel(audioFileValidator = { file -> file.isFile && file.length() > 16 })
+        vm.registerWithEmail("m1v4@ejemplo.com", "clave1234", "M1V4")
+        advanceUntilIdle()
+
+        val invalidZip = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { z ->
+                z.putNextEntry(ZipEntry("backup.json"))
+                z.write(
+                    """
+                    {
+                      "schemaVersion": 1,
+                      "exportedAt": 5000,
+                      "email": "m1v4@ejemplo.com",
+                      "displayName": "M1V4",
+                      "authProvider": "email",
+                      "settings": {
+                        "readerFontSizeSp": 20.0,
+                        "readerThemeName": "pergamino",
+                        "readerFontFamilyName": "Serif",
+                        "readerIsBold": false,
+                        "currentPlanDay": 0,
+                        "isPlanCompleted": false,
+                        "recentReadings": []
+                      },
+                      "userNotes": [
+                        { "title": "Nota válida", "content": "Debe restaurarse", "timestamp": 5000, "linkedScripture": null }
+                      ],
+                      "savedQuotes": [],
+                      "voiceNotes": [
+                        { "title": "Audio corrupto", "audioEntryName": "grabacion.m4a", "durationSecs": 4, "timestamp": 1000 }
+                      ]
+                    }
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                )
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/grabacion.m4a"))
+                z.write(byteArrayOf(1, 2, 3))
+                z.closeEntry()
+            }
+        }.toByteArray()
+
+        val staged = AccountBackupManager.stageBackupZip(ByteArrayInputStream(invalidZip), "m1v4@ejemplo.com", testFilesDir)
+        try {
+            val preview = vm.buildRestorePreview("m1v4@ejemplo.com", staged)
+            assertEquals(0, preview.newVoiceNotesCount)
+            assertEquals(listOf("Audio corrupto"), preview.invalidAudioTitles)
+            assertEquals(1, preview.newNotesCount)
+        } finally {
+            staged.cleanup()
+        }
+
+        val summary = vm.importAccountBackupFromStream(ByteArrayInputStream(invalidZip))
+        assertEquals(0, summary.voiceNotesRestored)
+        assertEquals(0, summary.audiosRestored)
+        assertEquals(listOf("Audio corrupto"), summary.invalidAudioTitles)
+        assertEquals(1, summary.notesRestored)
+        assertTrue(repository.getVoiceNotesListForOwner("m1v4@ejemplo.com").isEmpty())
+    }
+
+    @Test
+    fun `v5 Alta - ambiguous repair does not overwrite missing 440Hz note with 880Hz audio`() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.registerWithEmail("v5repair@ejemplo.com", "clave1234", "V5Repair")
+        advanceUntilIdle()
+
+        val tone440 = ByteArray(128) { (it + 10).toByte() }
+        val tone880 = ByteArray(128) { (it + 90).toByte() }
+
+        fun buildZip(bytes: ByteArray): ByteArray {
+            return ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { z ->
+                    z.putNextEntry(ZipEntry("backup.json"))
+                    z.write(
+                        """
+                        {
+                          "schemaVersion": 1,
+                          "exportedAt": 1000,
+                          "email": "v5repair@ejemplo.com",
+                          "displayName": "V5Repair",
+                          "authProvider": "email",
+                          "settings": {
+                            "readerFontSizeSp": 20.0,
+                            "readerThemeName": "pergamino",
+                            "readerFontFamilyName": "Serif",
+                            "readerIsBold": false,
+                            "currentPlanDay": 0,
+                            "isPlanCompleted": false,
+                            "recentReadings": []
+                          },
+                          "userNotes": [],
+                          "savedQuotes": [],
+                          "voiceNotes": [
+                            { "title": "Primera", "audioEntryName": "grabacion.m4a", "durationSecs": 4, "timestamp": 1000 }
+                          ]
+                        }
+                        """.trimIndent().toByteArray(Charsets.UTF_8)
+                    )
+                    z.closeEntry()
+                    z.putNextEntry(ZipEntry("audio/grabacion.m4a"))
+                    z.write(bytes)
+                    z.closeEntry()
+                }
+            }.toByteArray()
+        }
+
+        val zip440 = buildZip(tone440)
+        val zip880 = buildZip(tone880)
+
+        // Restore original 440 Hz note and simulate losing its physical file
+        vm.importAccountBackupFromStream(ByteArrayInputStream(zip440))
+        val originalNote = repository.getVoiceNotesListForOwner("v5repair@ejemplo.com").single()
+        val originalId = originalNote.id
+        assertTrue(originalNote.audioSha256.isNotBlank())
+        assertTrue(File(originalNote.filePath).delete())
+
+        // Importing 880 Hz with same metadata MUST NOT hijack the missing 440 Hz row
+        val summary880 = vm.importAccountBackupFromStream(ByteArrayInputStream(zip880))
+        assertEquals(0, summary880.repairedAudios)
+        assertEquals(1, summary880.voiceNotesRestored)
+
+        val after880 = repository.getVoiceNotesListForOwner("v5repair@ejemplo.com")
+        assertEquals(2, after880.size)
+        val originalAfter880 = after880.first { it.id == originalId }
+        assertFalse("Original missing row must not be overwritten with 880 Hz", File(originalAfter880.filePath).exists())
+        val separate880 = after880.first { it.id != originalId }
+        assertArrayEquals(tone880, File(separate880.filePath).readBytes())
+
+        // Importing the TRUE 440 Hz backup DOES repair the original row by SHA-256 identity
+        val summary440Repair = vm.importAccountBackupFromStream(ByteArrayInputStream(zip440))
+        assertEquals(1, summary440Repair.repairedAudios)
+
+        val afterRepair = repository.getVoiceNotesListForOwner("v5repair@ejemplo.com")
+        assertEquals(2, afterRepair.size)
+        val repairedOriginal = afterRepair.first { it.id == originalId }
+        assertTrue(File(repairedOriginal.filePath).exists())
+        assertArrayEquals(tone440, File(repairedOriginal.filePath).readBytes())
+    }
+
+    @Test
+    fun `v5 Media - invalidAudioCount counts every corrupt entry even with duplicate titles`() = runTest(testDispatcher) {
+        val vm = createViewModel(audioFileValidator = { file -> file.isFile && file.length() > 16 })
+        vm.registerWithEmail("v5count@ejemplo.com", "clave1234", "V5Count")
+        advanceUntilIdle()
+
+        val validAudio = ByteArray(128) { (it + 5).toByte() }
+        val zipBytes = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { z ->
+                z.putNextEntry(ZipEntry("backup.json"))
+                z.write(
+                    """
+                    {
+                      "schemaVersion": 1,
+                      "exportedAt": 5000,
+                      "email": "v5count@ejemplo.com",
+                      "displayName": "V5Count",
+                      "authProvider": "email",
+                      "settings": {
+                        "readerFontSizeSp": 20.0,
+                        "readerThemeName": "pergamino",
+                        "readerFontFamilyName": "Serif",
+                        "readerIsBold": false,
+                        "currentPlanDay": 0,
+                        "isPlanCompleted": false,
+                        "recentReadings": []
+                      },
+                      "userNotes": [],
+                      "savedQuotes": [],
+                      "voiceNotes": [
+                        { "title": "Oración", "audioEntryName": "bad1.m4a", "durationSecs": 4, "timestamp": 1000 },
+                        { "title": "Oración", "audioEntryName": "bad2.m4a", "durationSecs": 5, "timestamp": 2000 },
+                        { "title": "Válida", "audioEntryName": "ok.m4a", "durationSecs": 6, "timestamp": 3000 }
+                      ]
+                    }
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                )
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/bad1.m4a"))
+                z.write(byteArrayOf(1, 2, 3))
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/bad2.m4a"))
+                z.write(byteArrayOf(4, 5, 6))
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/ok.m4a"))
+                z.write(validAudio)
+                z.closeEntry()
+            }
+        }.toByteArray()
+
+        val staged = AccountBackupManager.stageBackupZip(ByteArrayInputStream(zipBytes), "v5count@ejemplo.com", testFilesDir)
+        try {
+            val preview = vm.buildRestorePreview("v5count@ejemplo.com", staged)
+            assertEquals(2, preview.invalidAudioCount)
+            assertEquals(listOf("Oración"), preview.invalidAudioTitles)
+            assertEquals(1, preview.newVoiceNotesCount)
+        } finally {
+            staged.cleanup()
+        }
+
+        val summary = vm.importAccountBackupFromStream(ByteArrayInputStream(zipBytes))
+        assertEquals(2, summary.invalidAudioCount)
+        assertEquals(listOf("Oración"), summary.invalidAudioTitles)
+        assertEquals(1, summary.voiceNotesRestored)
+        assertEquals(1, repository.getVoiceNotesListForOwner("v5count@ejemplo.com").size)
+    }
+
+    @Test
+    fun `v6 Alta - hashMismatch omits mismatched audio in preview and summary while keeping valid and legacy audios`() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.registerWithEmail("v6hash@ejemplo.com", "clave1234", "V6Hash")
+        advanceUntilIdle()
+
+        val tone440 = ByteArray(128) { (it + 11).toByte() }
+        val tone880 = ByteArray(128) { (it + 77).toByte() }
+        val toneOther = ByteArray(128) { (it + 33).toByte() }
+        fun sha256(bytes: ByteArray): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+        val hash440 = sha256(tone440)
+        val hashOther = sha256(toneOther)
+
+        // Case 1: Exact hashMismatch reproduction on empty account (declares 440 Hz, contains 880 Hz)
+        val singleMismatchZip = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { z ->
+                z.putNextEntry(ZipEntry("backup.json"))
+                z.write(
+                    """
+                    {
+                      "schemaVersion": 1,
+                      "exportedAt": 1000,
+                      "email": "v6hash@ejemplo.com",
+                      "displayName": "V6Hash",
+                      "authProvider": "email",
+                      "settings": {
+                        "readerFontSizeSp": 20.0,
+                        "readerThemeName": "pergamino",
+                        "readerFontFamilyName": "Serif",
+                        "readerIsBold": false,
+                        "currentPlanDay": 0,
+                        "isPlanCompleted": false,
+                        "recentReadings": []
+                      },
+                      "userNotes": [],
+                      "savedQuotes": [],
+                      "voiceNotes": [
+                        { "title": "Primera", "audioSha256": "$hash440", "audioEntryName": "grabacion.m4a", "durationSecs": 4, "timestamp": 1000 }
+                      ]
+                    }
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                )
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/grabacion.m4a"))
+                z.write(tone880)
+                z.closeEntry()
+            }
+        }.toByteArray()
+
+        val stagedSingle = AccountBackupManager.stageBackupZip(ByteArrayInputStream(singleMismatchZip), "v6hash@ejemplo.com", testFilesDir)
+        try {
+            val previewSingle = vm.buildRestorePreview("v6hash@ejemplo.com", stagedSingle)
+            assertEquals(1, previewSingle.hashMismatchAudioCount)
+            assertEquals(listOf("Primera"), previewSingle.hashMismatchAudioTitles)
+            assertEquals(0, previewSingle.newVoiceNotesCount)
+        } finally {
+            stagedSingle.cleanup()
+        }
+
+        val summarySingle = vm.importAccountBackupFromStream(ByteArrayInputStream(singleMismatchZip))
+        assertEquals(1, summarySingle.hashMismatchAudioCount)
+        assertEquals(listOf("Primera"), summarySingle.hashMismatchAudioTitles)
+        assertEquals(0, summarySingle.voiceNotesRestored)
+        assertTrue(repository.getVoiceNotesListForOwner("v6hash@ejemplo.com").isEmpty())
+
+        // Case 2: Mixed ZIP with 2 mismatched entries sharing title "Oración", 1 valid uppercase hash, and 1 legacy entry without hash
+        val mixedZip = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { z ->
+                z.putNextEntry(ZipEntry("backup.json"))
+                z.write(
+                    """
+                    {
+                      "schemaVersion": 1,
+                      "exportedAt": 5000,
+                      "email": "v6hash@ejemplo.com",
+                      "displayName": "V6Hash",
+                      "authProvider": "email",
+                      "settings": {
+                        "readerFontSizeSp": 20.0,
+                        "readerThemeName": "pergamino",
+                        "readerFontFamilyName": "Serif",
+                        "readerIsBold": false,
+                        "currentPlanDay": 0,
+                        "isPlanCompleted": false,
+                        "recentReadings": []
+                      },
+                      "userNotes": [],
+                      "savedQuotes": [],
+                      "voiceNotes": [
+                        { "title": "Oración", "audioSha256": "$hashOther", "audioEntryName": "bad1.m4a", "durationSecs": 4, "timestamp": 1000 },
+                        { "title": "Oración", "audioSha256": "$hashOther", "audioEntryName": "bad2.m4a", "durationSecs": 5, "timestamp": 2000 },
+                        { "title": "Huella válida", "audioSha256": "${hash440.uppercase()}", "audioEntryName": "ok_hash.m4a", "durationSecs": 6, "timestamp": 3000 },
+                        { "title": "Respaldo antiguo", "audioEntryName": "legacy.m4a", "durationSecs": 7, "timestamp": 4000 }
+                      ]
+                    }
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                )
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/bad1.m4a"))
+                z.write(tone880)
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/bad2.m4a"))
+                z.write(tone440)
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/ok_hash.m4a"))
+                z.write(tone440)
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/legacy.m4a"))
+                z.write(tone880)
+                z.closeEntry()
+            }
+        }.toByteArray()
+
+        val stagedMixed = AccountBackupManager.stageBackupZip(ByteArrayInputStream(mixedZip), "v6hash@ejemplo.com", testFilesDir)
+        try {
+            val previewMixed = vm.buildRestorePreview("v6hash@ejemplo.com", stagedMixed)
+            assertEquals(2, previewMixed.hashMismatchAudioCount)
+            assertEquals(listOf("Oración"), previewMixed.hashMismatchAudioTitles)
+            assertEquals(2, previewMixed.newVoiceNotesCount)
+        } finally {
+            stagedMixed.cleanup()
+        }
+
+        val summaryMixed = vm.importAccountBackupFromStream(ByteArrayInputStream(mixedZip))
+        assertEquals(2, summaryMixed.hashMismatchAudioCount)
+        assertEquals(listOf("Oración"), summaryMixed.hashMismatchAudioTitles)
+        assertEquals(2, summaryMixed.voiceNotesRestored)
+        assertEquals(2, summaryMixed.audiosRestored)
+
+        val storedVoices = repository.getVoiceNotesListForOwner("v6hash@ejemplo.com")
+        assertEquals(2, storedVoices.size)
+        assertArrayEquals(tone440, File(storedVoices.first { it.title == "Huella válida" }.filePath).readBytes())
+        assertArrayEquals(tone880, File(storedVoices.first { it.title == "Respaldo antiguo" }.filePath).readBytes())
+    }
+
+    @Test
+    fun `v6 Alta - export verifies actual audio bytes and omits modified files while hashing legacy notes`() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.registerWithEmail("v6export@ejemplo.com", "clave1234", "V6Export")
+        advanceUntilIdle()
+
+        val tone440 = ByteArray(128) { (it + 15).toByte() }
+        val tone880 = ByteArray(128) { (it + 60).toByte() }
+        fun sha256(bytes: ByteArray): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+        val intactFile = File(testFilesDir, "intact.m4a").apply { writeBytes(tone440) }
+        val alteredFile = File(testFilesDir, "altered.m4a").apply { writeBytes(tone880) }
+        val legacyFile = File(testFilesDir, "legacy.m4a").apply { writeBytes(tone880) }
+
+        repository.insertVoiceNote(
+            VoiceNote(
+                title = "Audio intacto",
+                filePath = intactFile.absolutePath,
+                durationSecs = 4,
+                timestamp = 1000L,
+                ownerEmail = "v6export@ejemplo.com",
+                audioSha256 = sha256(tone440)
+            )
+        )
+        repository.insertVoiceNote(
+            VoiceNote(
+                title = "Audio alterado",
+                filePath = alteredFile.absolutePath,
+                durationSecs = 4,
+                timestamp = 2000L,
+                ownerEmail = "v6export@ejemplo.com",
+                audioSha256 = sha256(tone440) // Stored hash does not match tone880 on disk
+            )
+        )
+        repository.insertVoiceNote(
+            VoiceNote(
+                title = "Audio legado",
+                filePath = legacyFile.absolutePath,
+                durationSecs = 4,
+                timestamp = 3000L,
+                ownerEmail = "v6export@ejemplo.com",
+                audioSha256 = ""
+            )
+        )
+
+        val zipOut = ByteArrayOutputStream()
+        val exportSummary = vm.exportAccountBackupDetailedToStream(zipOut)
+        assertEquals(2, exportSummary.exportedAudios)
+        assertEquals(1, exportSummary.hashMismatchAudioCount)
+        assertEquals(listOf("Audio alterado"), exportSummary.hashMismatchAudioTitles)
+
+        val freshDb = Room.inMemoryDatabaseBuilder(app, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
+            .build()
+        val freshDir = File(app.cacheDir, "v6_export_fresh_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            app.getSharedPreferences("bible_settings", Context.MODE_PRIVATE).edit().clear().commit()
+            val freshRepo = BibleRepository(freshDb.bibleDao())
+            val freshVm = createViewModel(repo = freshRepo, filesDir = freshDir)
+            freshVm.registerWithEmail("v6export@ejemplo.com", "clave1234", "V6Export")
+            advanceUntilIdle()
+
+            val restoreSummary = freshVm.importAccountBackupFromStream(ByteArrayInputStream(zipOut.toByteArray()))
+            assertEquals(2, restoreSummary.voiceNotesRestored)
+            assertEquals(0, restoreSummary.hashMismatchAudioCount)
+            val restored = freshRepo.getVoiceNotesListForOwner("v6export@ejemplo.com")
+            assertEquals(setOf("Audio intacto", "Audio legado"), restored.map { it.title }.toSet())
+        } finally {
+            freshDb.close()
+            freshDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `v6 Media - stageBackupZip enforces entry, json, audio and total size limits and cleans temp directories`() {
+        fun buildZip(entries: List<Pair<String, ByteArray>>): ByteArray {
+            return ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { z ->
+                    for ((name, bytes) in entries) {
+                        z.putNextEntry(ZipEntry(name))
+                        z.write(bytes)
+                        z.closeEntry()
+                    }
+                }
+            }.toByteArray()
+        }
+
+        val validJsonBytes = """
+            {
+              "schemaVersion": 1,
+              "exportedAt": 1000,
+              "email": "limites@ejemplo.com",
+              "displayName": "Limites",
+              "authProvider": "email",
+              "settings": {
+                "readerFontSizeSp": 20.0,
+                "readerThemeName": "pergamino",
+                "readerFontFamilyName": "Serif",
+                "readerIsBold": false,
+                "currentPlanDay": 0,
+                "isPlanCompleted": false,
+                "recentReadings": []
+              },
+              "userNotes": [],
+              "savedQuotes": [],
+              "voiceNotes": []
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        fun assertRejectedAndClean(zipBytes: ByteArray, limits: BackupImportLimits) {
+            var rejected = false
+            try {
+                AccountBackupManager.stageBackupZip(
+                    inputStream = ByteArrayInputStream(zipBytes),
+                    expectedEmail = "limites@ejemplo.com",
+                    audioRootDir = testFilesDir,
+                    limits = limits
+                )
+            } catch (_: IllegalArgumentException) {
+                rejected = true
+            }
+            assertTrue("Expected ZIP to be rejected by limits", rejected)
+            val leftoverTemps = testFilesDir.listFiles().orEmpty().filter { it.name.startsWith(".import_tmp_") }
+            assertTrue("Temp directories should be cleaned up", leftoverTemps.isEmpty())
+        }
+
+        // 1. Entry count limit
+        assertRejectedAndClean(
+            buildZip(
+                listOf(
+                    "backup.json" to validJsonBytes,
+                    "audio/a.m4a" to byteArrayOf(1, 2, 3, 4),
+                    "audio/b.m4a" to byteArrayOf(5, 6, 7, 8)
+                )
+            ),
+            BackupImportLimits(maxEntries = 2)
+        )
+
+        // 2. JSON size limit
+        assertRejectedAndClean(
+            buildZip(listOf("backup.json" to validJsonBytes)),
+            BackupImportLimits(maxJsonBytes = 64L)
+        )
+
+        // 3. Single audio size limit
+        assertRejectedAndClean(
+            buildZip(
+                listOf(
+                    "backup.json" to validJsonBytes,
+                    "audio/grande.m4a" to ByteArray(256) { 1 }
+                )
+            ),
+            BackupImportLimits(maxAudioEntryBytes = 128L)
+        )
+
+        // 4. Total uncompressed size limit across entries that individually fit
+        assertRejectedAndClean(
+            buildZip(
+                listOf(
+                    "backup.json" to validJsonBytes,
+                    "audio/uno.m4a" to ByteArray(100) { 1 },
+                    "audio/dos.m4a" to ByteArray(100) { 2 }
+                )
+            ),
+            BackupImportLimits(
+                maxJsonBytes = validJsonBytes.size.toLong() + 10L,
+                maxAudioEntryBytes = 150L,
+                maxTotalUncompressedBytes = validJsonBytes.size.toLong() + 150L
+            )
+        )
+    }
+
+    @Test
+    fun `v6 Media - cancellation during staging or preview cleans temporary files`() = runTest(testDispatcher) {
+        val validJsonBytes = """
+            {
+              "schemaVersion": 1,
+              "exportedAt": 1000,
+              "email": "cancel@ejemplo.com",
+              "displayName": "Cancel",
+              "authProvider": "email",
+              "settings": {
+                "readerFontSizeSp": 20.0,
+                "readerThemeName": "pergamino",
+                "readerFontFamilyName": "Serif",
+                "readerIsBold": false,
+                "currentPlanDay": 0,
+                "isPlanCompleted": false,
+                "recentReadings": []
+              },
+              "userNotes": [],
+              "savedQuotes": [],
+              "voiceNotes": [
+                { "title": "Audio", "audioEntryName": "audio.m4a", "durationSecs": 4, "timestamp": 1000 }
+              ]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val zipBytes = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { z ->
+                z.putNextEntry(ZipEntry("backup.json"))
+                z.write(validJsonBytes)
+                z.closeEntry()
+                z.putNextEntry(ZipEntry("audio/audio.m4a"))
+                z.write(ByteArray(64) { 7 })
+                z.closeEntry()
+            }
+        }.toByteArray()
+
+        var checks = 0
+        var threwCancel = false
+        try {
+            AccountBackupManager.stageBackupZip(
+                inputStream = ByteArrayInputStream(zipBytes),
+                expectedEmail = "cancel@ejemplo.com",
+                audioRootDir = testFilesDir,
+                checkActive = {
+                    checks++
+                    if (checks >= 3) throw CancellationException("Cancelado en prueba")
+                }
+            )
+        } catch (_: CancellationException) {
+            threwCancel = true
+        }
+        assertTrue(threwCancel)
+        assertTrue(testFilesDir.listFiles().orEmpty().none { it.name.startsWith(".import_tmp_") })
+
+        // Preview cancellation cleans staged temp directory
+        val vm = createViewModel()
+        vm.registerWithEmail("cancel@ejemplo.com", "clave1234", "Cancel")
+        advanceUntilIdle()
+        val zipFile = File(testFilesDir, "preview_cancel.zip").apply { writeBytes(zipBytes) }
+        vm.importAccountBackupFromUri(android.net.Uri.fromFile(zipFile))
+        advanceUntilIdle()
+        val preview = vm.pendingBackupRestore
+        assertNotNull(preview)
+        assertTrue(preview!!.stagedBackup.tempDir.exists())
+        vm.cancelPendingBackupRestore()
+        assertNull(vm.pendingBackupRestore)
+        assertFalse(preview.stagedBackup.tempDir.exists())
     }
 }
